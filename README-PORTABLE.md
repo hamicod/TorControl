@@ -27,6 +27,12 @@ This folder is self-contained: copy the whole folder to any Windows 10/11 x64 ma
 
 No Tor, Psiphon, VC++ runtime, .NET, WebView2 or other package needs to be installed separately.
 
+## Language
+
+The Settings header has an `EN | فارسی` toggle. Persian (Farsi) localizes the main screen,
+settings tabs, tray menu/tooltips, status labels and common notices; the choice is saved in
+`%APPDATA%\TorControl\settings.json` as `"language": "fa"` (or `"en"`).
+
 ## Paths and state
 
 * All writable state is stored per user in `%APPDATA%\TorControl\`:

@@ -33,10 +33,17 @@ pub struct Settings {
     /// Policy for traffic that matches no other rule: `true` = tunnel (Egress), `false` = DIRECT.
     #[serde(default = "default_true")]
     pub default_tunnel: bool,
+    /// UI language: `"en"` (English) or `"fa"` (Persian / Farsi).
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_language() -> String {
+    "en".to_string()
 }
 
 impl Default for Settings {
@@ -50,6 +57,7 @@ impl Default for Settings {
             direct_domains: Vec::new(),
             block_domains: Vec::new(),
             default_tunnel: true,
+            language: default_language(),
         }
     }
 }
@@ -72,6 +80,16 @@ impl Settings {
         fs::write(&tmp, json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
         Ok(())
+    }
+}
+
+/// Normalizes a UI language code to `"fa"` (Persian) or `"en"` (English, fallback).
+pub fn normalize_language(input: &str) -> String {
+    let code = input.trim().to_ascii_lowercase();
+    if code == "fa" || code == "persian" || code == "farsi" || code.starts_with("fa-") || code.starts_with("fa_") {
+        "fa".to_string()
+    } else {
+        "en".to_string()
     }
 }
 
@@ -312,5 +330,10 @@ mod tests {
         assert!(s.default_tunnel);
         assert!(s.block_domains.is_empty());
         assert!(s.tor_apps.is_empty());
+        assert_eq!(s.language, "en");
+        assert_eq!(normalize_language("fa"), "fa");
+        assert_eq!(normalize_language("fa-IR"), "fa");
+        assert_eq!(normalize_language("en"), "en");
+        assert_eq!(normalize_language("de"), "en");
     }
 }

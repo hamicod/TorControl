@@ -51,6 +51,7 @@ pub struct TrayState {
     pub tor_owned: AtomicBool,
     pub tor_external: AtomicBool,
     pub busy: AtomicBool,
+    pub language_fa: AtomicBool,
 }
 
 impl TrayState {
@@ -67,6 +68,9 @@ impl TrayState {
     }
     pub fn set_busy(&self, busy: bool) {
         self.busy.store(busy, Ordering::Relaxed);
+    }
+    pub fn set_language(&self, persian: bool) {
+        self.language_fa.store(persian, Ordering::Relaxed);
     }
 }
 
@@ -209,22 +213,37 @@ fn show_context_menu(hwnd: HWND, state: &TrayState, cmd_tx: &Sender<Command>) {
         let owned = state.tor_owned.load(Ordering::Relaxed);
         let external = state.tor_external.load(Ordering::Relaxed);
         let busy = state.busy.load(Ordering::Relaxed);
+        let fa = state.language_fa.load(Ordering::Relaxed);
 
         let check = |on: bool| if on { MF_CHECKED } else { 0 };
-        let tunnel_label = wide(&format!(
-            "Tunnel / Proxy (Mihomo TUN): {}",
-            if tunnel_on { "ON" } else { "OFF" }
-        ));
+        let on_off = |on: bool| match (fa, on) {
+            (true, true) => "روشن",
+            (true, false) => "خاموش",
+            (false, true) => "ON",
+            (false, false) => "OFF",
+        };
+        let tunnel_label = if fa {
+            wide(&format!(
+                "تونل / پروکسی (TUN میهومو): {}",
+                on_off(tunnel_on)
+            ))
+        } else {
+            wide(&format!(
+                "Tunnel / Proxy (Mihomo TUN): {}",
+                on_off(tunnel_on)
+            ))
+        };
         AppendMenuW(
             menu,
             MF_STRING | check(tunnel_on),
             MENU_TUNNEL as usize,
             tunnel_label.as_ptr(),
         );
-        let psiphon_label = wide(&format!(
-            "Psiphon over Tor: {}",
-            if psiphon_on { "ON" } else { "OFF" }
-        ));
+        let psiphon_label = if fa {
+            wide(&format!("سایفون روی تور: {}", on_off(psiphon_on)))
+        } else {
+            wide(&format!("Psiphon over Tor: {}", on_off(psiphon_on)))
+        };
         AppendMenuW(
             menu,
             MF_STRING | check(psiphon_on),
@@ -240,7 +259,15 @@ fn show_context_menu(hwnd: HWND, state: &TrayState, cmd_tx: &Sender<Command>) {
         } else {
             owned || external
         };
-        let tor_label = if phase == 3 {
+        let tor_label = if fa {
+            if phase == 3 {
+                wide("در حال توقف تور...")
+            } else if stops_tor {
+                wide("توقف تور")
+            } else {
+                wide("روشن‌کردن تور")
+            }
+        } else if phase == 3 {
             wide("Stopping Tor...")
         } else if stops_tor {
             wide("Stop Tor")
@@ -250,7 +277,11 @@ fn show_context_menu(hwnd: HWND, state: &TrayState, cmd_tx: &Sender<Command>) {
         let tor_flags = MF_STRING | if busy || phase == 3 { MF_GRAYED } else { 0 };
         AppendMenuW(menu, tor_flags, MENU_TOR as usize, tor_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        let exit_label = wide("Exit TorControl (full cleanup & restore)");
+        let exit_label = if fa {
+            wide("خروج از TorControl (پاک‌سازی کامل و بازگردانی)")
+        } else {
+            wide("Exit TorControl (full cleanup & restore)")
+        };
         AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, exit_label.as_ptr());
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -343,6 +374,7 @@ fn tray_thread(state: Arc<TrayState>, cmd_tx: Sender<Command>) {
         TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
         let mut is_on: Option<bool> = None;
+        let mut is_fa: Option<bool> = None;
         let mut added = false;
         let mut msg: MSG = std::mem::zeroed();
         loop {
@@ -360,12 +392,14 @@ fn tray_thread(state: Arc<TrayState>, cmd_tx: Sender<Command>) {
                 show_context_menu(hwnd, &state, &cmd_tx);
             }
             let on = state.tunnel_on.load(Ordering::Relaxed);
-            if is_on != Some(on) {
+            let fa = state.language_fa.load(Ordering::Relaxed);
+            if is_on != Some(on) || is_fa != Some(fa) {
                 let icon = if on { icon_green } else { icon_red };
-                let tip = if on {
-                    "Tor Control - tunnel ON (Mihomo TUN, fail-closed)"
-                } else {
-                    "Tor Control - tunnel OFF"
+                let tip = match (fa, on) {
+                    (true, true) => "Tor Control - تونل روشن (TUN میهومو، بسته)",
+                    (true, false) => "Tor Control - تونل خاموش",
+                    (false, true) => "Tor Control - tunnel ON (Mihomo TUN, fail-closed)",
+                    (false, false) => "Tor Control - tunnel OFF",
                 };
                 let nid = make_nid(hwnd, icon, tip);
                 if !added {
@@ -374,6 +408,7 @@ fn tray_thread(state: Arc<TrayState>, cmd_tx: Sender<Command>) {
                     Shell_NotifyIconW(NIM_MODIFY, &nid);
                 }
                 is_on = Some(on);
+                is_fa = Some(fa);
             }
             thread::sleep(Duration::from_millis(100));
         }

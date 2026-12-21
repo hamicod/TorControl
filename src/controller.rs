@@ -66,6 +66,8 @@ pub enum Command {
     AddBlockDomain(String),
     RemoveBlockDomain(String),
     SetDefaultTunnel(bool),
+    /// UI language: `"en"` or `"fa"`.
+    SetLanguage(String),
     /// Graceful full cleanup (tunnel, kill switch, Psiphon, legacy proxy restore, owned Tor).
     Shutdown(Sender<()>),
 }
@@ -114,6 +116,8 @@ pub struct ViewState {
     pub direct_domains: Vec<String>,
     pub block_domains: Vec<String>,
     pub default_tunnel: bool,
+    /// UI language code: `"en"` or `"fa"`.
+    pub language: String,
     pub busy: bool,
     pub notice: Option<Notice>,
     pub socks_port: u16,
@@ -142,6 +146,7 @@ impl ViewState {
             direct_domains: Vec::new(),
             block_domains: Vec::new(),
             default_tunnel: true,
+            language: "en".to_string(),
             busy: false,
             notice: None,
             socks_port,
@@ -288,7 +293,8 @@ impl Controller {
         counters: Arc<TrafficCounters>,
         tray: Arc<TrayState>,
     ) -> Self {
-        let settings = Settings::load(&cfg.settings_file());
+        let mut settings = Settings::load(&cfg.settings_file());
+        settings.language = settings::normalize_language(&settings.language);
         let initial_traffic = counters.snapshot();
         Self {
             cfg,
@@ -617,6 +623,7 @@ impl Controller {
             Command::AddBlockDomain(domain) => self.add_block_domain(domain),
             Command::RemoveBlockDomain(domain) => self.remove_block_domain(&domain),
             Command::SetDefaultTunnel(tunnel) => self.set_default_tunnel(tunnel),
+            Command::SetLanguage(code) => self.set_language(code),
             Command::Shutdown(ack) => {
                 self.shutdown_cleanup();
                 let _ = ack.send(());
@@ -628,6 +635,16 @@ impl Controller {
         if let Err(e) = self.settings.save(&self.cfg.settings_file()) {
             self.set_notice(format!("Could not save settings: {e}"), true);
         }
+    }
+
+    fn set_language(&mut self, code: String) {
+        let code = settings::normalize_language(&code);
+        if self.settings.language != code {
+            self.settings.language = code;
+            self.save_settings();
+            self.notice = None;
+        }
+        self.publish(true);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2480,6 +2497,7 @@ impl Controller {
             direct_domains: self.settings.direct_domains.clone(),
             block_domains: self.settings.block_domains.clone(),
             default_tunnel: self.settings.default_tunnel,
+            language: self.settings.language.clone(),
             busy: self.busy,
             notice: self.notice.clone(),
             socks_port: self.cfg.socks_port,
@@ -2500,6 +2518,8 @@ impl Controller {
             self.external_active,
         );
         self.tray.set_busy(self.busy);
+        self.tray
+            .set_language(self.settings.language == "fa");
         let view = self.build_view();
         if force || self.last_view.as_ref() != Some(&view) {
             self.last_view = Some(view.clone());

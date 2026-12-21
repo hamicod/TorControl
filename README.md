@@ -1,5 +1,9 @@
 # Tor Control
 
+> **فارسی:** رابط برنامه دو زبانه است؛ برای تغییر زبان، روی آیکن چرخ‌دنده (تنظیمات) کلیک کنید و در
+> بالای پنجره گزینه **فارسی** را بزنید. بسته پرتابل آماده (ویندوز ۱۰/۱۱ ۶۴ بیتی) در بخش
+> [Releases](https://github.com/hamicod/TorControl/releases) قابل دانلود است.
+
 A portable Windows desktop app (Rust + egui) that runs a fail-closed Mihomo TUN tunnel whose
 upstream is **Tor**, optionally with a **Psiphon-over-Tor** egress. The portable release bundles
 Tor, Psiphon, Mihomo and all required runtime files, so it works on a fresh Windows 10/11 x64
@@ -34,6 +38,9 @@ The folder contains `tor-control.exe`, `mihomo.exe`, `tor\` (Tor + GeoIP + plugg
 * **Traffic strip**: live download/upload speed and persistent volume totals (`traffic.json`),
   accumulated from Mihomo `/connections` totals; survive engine restarts and app restarts; only
   the reset button clears them.
+* **Language**: the Settings header has an `EN | فارسی` toggle; the UI, tray menu/tooltips,
+  status labels and common notices switch between English and Persian, and the choice is saved
+  as `"language"` in `settings.json`.
 * **Settings (gear)**: tabs for Apps (excluded apps, `tor_apps`), Domains (direct, block) and
   General (default policy Tunnel/Direct).
 * **Tray**: minimize hides to tray; double-click restores; tray menu has Tor on/off, Tunnel/Proxy,

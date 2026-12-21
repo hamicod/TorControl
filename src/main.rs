@@ -11,6 +11,7 @@ mod admin;
 mod config;
 mod controller;
 mod engine;
+mod i18n;
 mod killswitch;
 mod psiphon;
 mod settings;
@@ -142,6 +143,23 @@ fn install_fonts(ctx: &egui::Context) {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "segoe-ui".to_owned());
+    }
+    // Persian/Arabic glyph fallback. Segoe UI lacks the Arabic script; Tahoma ships with
+    // Windows and covers Persian letters and shaping.
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\tahoma.ttf") {
+        fonts.font_data.insert(
+            "tahoma-fallback".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        let proportional = fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default();
+        if proportional.is_empty() {
+            proportional.push("tahoma-fallback".to_owned());
+        } else {
+            proportional.insert(1, "tahoma-fallback".to_owned());
+        }
     }
     let bold_face = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
         .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf"));
@@ -698,6 +716,7 @@ impl TorControlApp {
         let (down, up) = self.update_speeds();
 
         // --- Paint ---------------------------------------------------------------------------
+        let fa = view.language == "fa";
         let painter = ui.painter_at(stage);
         let color = self.color;
         let time = self.time;
@@ -819,12 +838,24 @@ impl TorControlApp {
 
         // Status title
         let status = match &view.phase {
-            TorPhase::Stopped => "Tor Disconnected",
-            TorPhase::Connecting { .. } => "Connecting…",
-            TorPhase::Reconnecting { .. } => "Reconnecting…",
-            TorPhase::Connected => "Tor Connected",
-            TorPhase::Stopping => "Stopping…",
-            TorPhase::Error(_) => "Tor Error",
+            TorPhase::Stopped => {
+                if fa { "تور قطع است" } else { "Tor Disconnected" }
+            }
+            TorPhase::Connecting { .. } => {
+                if fa { "در حال اتصال…" } else { "Connecting…" }
+            }
+            TorPhase::Reconnecting { .. } => {
+                if fa { "در حال اتصال مجدد…" } else { "Reconnecting…" }
+            }
+            TorPhase::Connected => {
+                if fa { "تور متصل است" } else { "Tor Connected" }
+            }
+            TorPhase::Stopping => {
+                if fa { "در حال توقف…" } else { "Stopping…" }
+            }
+            TorPhase::Error(_) => {
+                if fa { "خطای تور" } else { "Tor Error" }
+            }
         };
         painter.text(
             Pos2::new(cx, card.top() + 296.0),
@@ -839,7 +870,7 @@ impl TorControlApp {
             Pos2::new(card.left() + 14.0, card.top() + 310.0),
             Pos2::new(card.right() - 14.0, card.top() + 372.0),
         );
-        let detail = detail_text(&view);
+        let detail = detail_text(&view, fa);
         let detail_color = rgba(TEXT_DETAIL, 1.0);
         let detail_galley = wrapped_galley(ui, &detail, font(12.5), detail_color, detail_rect.width(), 4);
         let detail_y = detail_rect.top() + ((detail_rect.height() - detail_galley.size().y) * 0.5).max(0.0);
@@ -850,7 +881,7 @@ impl TorControlApp {
         painter.text(
             Pos2::new(cx, card.top() + 387.0),
             Align2::CENTER_CENTER,
-            hint_text(&view),
+            hint_text(&view, fa),
             font(11.5),
             rgba(TEXT_HINT, 1.0),
         );
@@ -861,8 +892,8 @@ impl TorControlApp {
             &painter,
             proxy_panel,
             hover_proxy,
-            "Tunnel Engine",
-            &proxy_subtitle(&view, can_toggle_proxy),
+            if fa { "موتور تونل" } else { "Tunnel Engine" },
+            &proxy_subtitle(&view, can_toggle_proxy, fa),
             proxy_dim,
         );
         paint_switch(&painter, proxy_panel, switch_t, proxy_dim);
@@ -873,8 +904,8 @@ impl TorControlApp {
             &painter,
             psiphon_panel,
             hover_psiphon,
-            "Psiphon",
-            &psiphon_subtitle(&view),
+            if fa { "سایفون" } else { "Psiphon" },
+            &psiphon_subtitle(&view, fa),
             psiphon_dim,
         );
         paint_switch(&painter, psiphon_panel, psiphon_t, psiphon_dim);
@@ -910,7 +941,7 @@ impl TorControlApp {
             Pos2::new(region_pill.left() + 10.0, region_pill.center().y - 0.5),
             Align2::LEFT_CENTER,
             if view.psiphon_region.is_empty() {
-                "Auto"
+                if fa { "خودکار" } else { "Auto" }
             } else {
                 view.psiphon_region.as_str()
             },
@@ -942,7 +973,7 @@ impl TorControlApp {
             };
             let notice_galley = wrapped_galley(
                 ui,
-                &notice.text,
+                &i18n::localize_notice(&notice.text, fa),
                 font(12.0),
                 notice_color,
                 notice_rect.width(),
@@ -958,23 +989,39 @@ impl TorControlApp {
             );
             let (status_text, status_color) = if view.engine_running {
                 (
-                    format!(
-                        "Mihomo TUN active · {} · kill switch {}",
-                        tunnel_egress_label(&view),
-                        if view.kill_switch_armed { "armed" } else { "NOT armed" }
-                    ),
+                    if fa {
+                        format!(
+                            "TUN میهومو فعال · {} · کلید قطع {}",
+                            tunnel_egress_label(&view, fa),
+                            if view.kill_switch_armed { "مسلح" } else { "غیرمسلح" }
+                        )
+                    } else {
+                        format!(
+                            "Mihomo TUN active · {} · kill switch {}",
+                            tunnel_egress_label(&view, fa),
+                            if view.kill_switch_armed { "armed" } else { "NOT armed" }
+                        )
+                    },
                     [0.36, 0.80, 0.62],
                 )
             } else if view.engine_restarting {
                 (
-                    "Fail-closed: Mihomo engine is restarting; non-tunnel traffic is blocked"
-                        .to_string(),
+                    if fa {
+                        "حالت بسته: موتور میهومو در حال راه‌اندازی مجدد است؛ ترافیک خارج از تونل مسدود می‌شود"
+                    } else {
+                        "Fail-closed: Mihomo engine is restarting; non-tunnel traffic is blocked"
+                    }
+                    .to_string(),
                     NOTICE_ERROR,
                 )
             } else {
                 (
-                    "Fail-closed: Mihomo engine is not ready; non-tunnel traffic is blocked"
-                        .to_string(),
+                    if fa {
+                        "حالت بسته: موتور میهومو آماده نیست؛ ترافیک خارج از تونل مسدود می‌شود"
+                    } else {
+                        "Fail-closed: Mihomo engine is not ready; non-tunnel traffic is blocked"
+                    }
+                    .to_string(),
                     NOTICE_ERROR,
                 )
             };
@@ -1038,9 +1085,15 @@ impl TorControlApp {
                     );
                 }
                 let (code_text, name_text): (String, &str) = if code.is_empty() {
-                    ("Auto".to_string(), "best available")
+                    (
+                        if fa { "خودکار".to_string() } else { "Auto".to_string() },
+                        if fa { "بهترین کشور موجود" } else { "best available" },
+                    )
                 } else {
-                    (code.clone(), settings::country_name(code).unwrap_or(""))
+                    (
+                        code.clone(),
+                        i18n::country_name(code, fa).unwrap_or(""),
+                    )
                 };
                 let code_col = if selected {
                     [0.36, 0.88, 0.68]
@@ -1131,6 +1184,7 @@ impl TorControlApp {
     // -----------------------------------------------------------------------------------------
 
     fn draw_settings(&mut self, ui: &mut egui::Ui, view: &ViewState) {
+        let fa = view.language == "fa";
         let area = ui.max_rect();
         let stage = Rect::from_center_size(area.center(), Vec2::new(WINDOW_W, WINDOW_H));
         let card = stage.shrink(14.0);
@@ -1151,11 +1205,70 @@ impl TorControlApp {
         painter.text(
             Pos2::new(left, top + 32.0),
             Align2::LEFT_CENTER,
-            "Settings",
+            if fa { "تنظیمات" } else { "Settings" },
             semibold(18.0),
             rgba(TEXT_MAIN, 1.0),
         );
         let close_center = Pos2::new(right - 4.0, top + 32.0);
+        // Language toggle in the header (available on every settings tab): EN | فارسی.
+        let lang_w = 44.0;
+        let lang_h = 26.0;
+        let fa_rect = Rect::from_min_size(
+            Pos2::new(close_center.x - 22.0 - lang_w, top + 32.0 - lang_h * 0.5),
+            Vec2::new(lang_w, lang_h),
+        );
+        let en_rect = Rect::from_min_size(
+            Pos2::new(fa_rect.left() - 4.0 - lang_w, fa_rect.top()),
+            Vec2::new(lang_w, lang_h),
+        );
+        for (rect, code, label, active) in [
+            (en_rect, "en", "EN", !fa),
+            (fa_rect, "fa", "فارسی", fa),
+        ] {
+            let resp = ui.interact(
+                rect,
+                egui::Id::unique(format!("tc-lang-{code}")),
+                Sense::click(),
+            );
+            let hover = resp.hovered() && !active;
+            let fill = if active {
+                [30.0 / 255.0, 74.0 / 255.0, 64.0 / 255.0]
+            } else {
+                mix(PANEL_F, PANEL_HOVER_F, if hover { 1.0 } else { 0.0 })
+            };
+            let border = if active {
+                [0.24, 0.72, 0.58]
+            } else {
+                PANEL_BORDER_F
+            };
+            painter.rect_filled(rect, CornerRadius::same(8), rgba(fill, 1.0));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, rgba(border, 1.0)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                semibold(11.0),
+                rgba(
+                    if active {
+                        [0.72, 0.95, 0.87]
+                    } else {
+                        mix(TEXT_DETAIL, TEXT_MAIN, if hover { 1.0 } else { 0.35 })
+                    },
+                    1.0,
+                ),
+            );
+            if resp.clicked() && !active {
+                let _ = self.cmd_tx.send(Command::SetLanguage(code.to_string()));
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
         let close_hit = Rect::from_center_size(close_center, Vec2::splat(30.0));
         let close_resp = ui.interact(close_hit, egui::Id::unique("tc-settings-close"), Sense::click());
         let close_hover = close_resp.hovered();
@@ -1176,7 +1289,11 @@ impl TorControlApp {
         // ---- Tabs: Apps | Domains | General -------------------------------------------------
         let mut tab = self.settings_tab.min(2);
         let tab_w = (width - 16.0) / 3.0;
-        let tab_rects = ["Apps", "Domains", "General"];
+        let tab_rects = if fa {
+            ["برنامه‌ها", "دامنه‌ها", "عمومی"]
+        } else {
+            ["Apps", "Domains", "General"]
+        };
         for (i, label) in tab_rects.iter().enumerate() {
             let rect = Rect::from_min_size(
                 Pos2::new(left + i as f32 * (tab_w + 8.0), top + 54.0),
@@ -1233,7 +1350,11 @@ impl TorControlApp {
                 painter.text(
                     Pos2::new(left, top + 102.0),
                     Align2::LEFT_CENTER,
-                    "TUNNEL APPS · through Mihomo Egress (Tor / Psiphon)",
+                    if fa {
+                        "برنامه‌های تونل · عبور از خروجی میهومو (تور / سایفون)"
+                    } else {
+                        "TUNNEL APPS · through Mihomo Egress (Tor / Psiphon)"
+                    },
                     semibold(10.5),
                     rgba(TEXT_LABEL, 1.0),
                 );
@@ -1253,7 +1374,13 @@ impl TorControlApp {
                         .text_color(rgba(TEXT_MAIN, 1.0))
                         .font(font(12.5)),
                 );
-                let mut add1 = paint_text_button(ui, &painter, add1_rect, "Add", "tc-add-tor-app");
+                let mut add1 = paint_text_button(
+                    ui,
+                    &painter,
+                    add1_rect,
+                    if fa { "افزودن" } else { "Add" },
+                    "tc-add-tor-app",
+                );
 
                 let tor_list = draw_settings_list(
                     ui,
@@ -1262,7 +1389,12 @@ impl TorControlApp {
                     Pos2::new(left, top + 152.0),
                     Vec2::new(width, list_h),
                     &view.tor_apps,
-                    "(no tunnel apps — default policy decides)",
+                    if fa {
+                        "(برنامه‌ای برای تونل نیست — سیاست پیش‌فرض تعیین می‌کند)"
+                    } else {
+                        "(no tunnel apps — default policy decides)"
+                    },
+                    fa,
                     &mut close,
                 );
                 for item in tor_list {
@@ -1273,7 +1405,11 @@ impl TorControlApp {
                 painter.text(
                     Pos2::new(left, top + 324.0),
                     Align2::LEFT_CENTER,
-                    "EXCLUDED APPS · connect directly (bypass tunnel)",
+                    if fa {
+                        "برنامه‌های مستثنی · اتصال مستقیم (بدون تونل)"
+                    } else {
+                        "EXCLUDED APPS · connect directly (bypass tunnel)"
+                    },
                     semibold(10.5),
                     rgba(TEXT_LABEL, 1.0),
                 );
@@ -1293,8 +1429,13 @@ impl TorControlApp {
                         .text_color(rgba(TEXT_MAIN, 1.0))
                         .font(font(12.5)),
                 );
-                let mut add2 =
-                    paint_text_button(ui, &painter, add2_rect, "Add", "tc-add-excluded-app");
+                let mut add2 = paint_text_button(
+                    ui,
+                    &painter,
+                    add2_rect,
+                    if fa { "افزودن" } else { "Add" },
+                    "tc-add-excluded-app",
+                );
 
                 let app_list = draw_settings_list(
                     ui,
@@ -1303,7 +1444,12 @@ impl TorControlApp {
                     Pos2::new(left, top + 374.0),
                     Vec2::new(width, list_h),
                     &view.excluded_apps,
-                    "(no excluded apps)",
+                    if fa {
+                        "(برنامه مستثنی‌ای نیست)"
+                    } else {
+                        "(no excluded apps)"
+                    },
+                    fa,
                     &mut close,
                 );
                 for item in app_list {
@@ -1335,7 +1481,11 @@ impl TorControlApp {
                 painter.text(
                     Pos2::new(left, top + 102.0),
                     Align2::LEFT_CENTER,
-                    "DIRECT DOMAINS · bypass tunnel (incl. subdomains)",
+                    if fa {
+                        "دامنه‌های مستقیم · دور زدن تونل (شامل زیردامنه‌ها)"
+                    } else {
+                        "DIRECT DOMAINS · bypass tunnel (incl. subdomains)"
+                    },
                     semibold(10.5),
                     rgba(TEXT_LABEL, 1.0),
                 );
@@ -1351,11 +1501,17 @@ impl TorControlApp {
                 let edit1 = ui.put(
                     input1_rect,
                     egui::TextEdit::singleline(&mut domain_input)
-                        .hint_text(".ir  or  example.com")
+                        .hint_text(if fa { ".ir یا example.com" } else { ".ir  or  example.com" })
                         .text_color(rgba(TEXT_MAIN, 1.0))
                         .font(font(12.5)),
                 );
-                let mut add1 = paint_text_button(ui, &painter, add1_rect, "Add", "tc-add-domain");
+                let mut add1 = paint_text_button(
+                    ui,
+                    &painter,
+                    add1_rect,
+                    if fa { "افزودن" } else { "Add" },
+                    "tc-add-domain",
+                );
 
                 let dom_list = draw_settings_list(
                     ui,
@@ -1364,7 +1520,12 @@ impl TorControlApp {
                     Pos2::new(left, top + 152.0),
                     Vec2::new(width, list_h),
                     &view.direct_domains,
-                    "(no direct domains)",
+                    if fa {
+                        "(دامنه مستقیمی نیست)"
+                    } else {
+                        "(no direct domains)"
+                    },
+                    fa,
                     &mut close,
                 );
                 for item in dom_list {
@@ -1375,7 +1536,11 @@ impl TorControlApp {
                 painter.text(
                     Pos2::new(left, top + 324.0),
                     Align2::LEFT_CENTER,
-                    "BLOCK DOMAINS · reject before all other rules",
+                    if fa {
+                        "دامنه‌های مسدود · رد قبل از سایر قوانین"
+                    } else {
+                        "BLOCK DOMAINS · reject before all other rules"
+                    },
                     semibold(10.5),
                     rgba(TEXT_LABEL, 1.0),
                 );
@@ -1395,7 +1560,13 @@ impl TorControlApp {
                         .text_color(rgba(TEXT_MAIN, 1.0))
                         .font(font(12.5)),
                 );
-                let mut add2 = paint_text_button(ui, &painter, add2_rect, "Add", "tc-add-block");
+                let mut add2 = paint_text_button(
+                    ui,
+                    &painter,
+                    add2_rect,
+                    if fa { "افزودن" } else { "Add" },
+                    "tc-add-block",
+                );
 
                 let block_list = draw_settings_list(
                     ui,
@@ -1404,7 +1575,12 @@ impl TorControlApp {
                     Pos2::new(left, top + 374.0),
                     Vec2::new(width, list_h),
                     &view.block_domains,
-                    "(no blocked domains)",
+                    if fa {
+                        "(دامنه مسدودی نیست)"
+                    } else {
+                        "(no blocked domains)"
+                    },
+                    fa,
                     &mut close,
                 );
                 for item in block_list {
@@ -1436,24 +1612,45 @@ impl TorControlApp {
                 painter.text(
                     Pos2::new(left, top + 102.0),
                     Align2::LEFT_CENTER,
-                    "DEFAULT POLICY · traffic matching no other rule",
+                    if fa {
+                        "سیاست پیش‌فرض · ترافیک بدون قانون دیگر"
+                    } else {
+                        "DEFAULT POLICY · traffic matching no other rule"
+                    },
                     semibold(10.5),
                     rgba(TEXT_LABEL, 1.0),
                 );
-                let options = [
-                    (
-                        true,
-                        "Tunnel (Egress)",
-                        "Unmatched traffic exits through Tor or Psiphon",
-                        "tc-default-tunnel",
-                    ),
-                    (
-                        false,
-                        "Direct",
-                        "Unmatched traffic bypasses the tunnel",
-                        "tc-default-direct",
-                    ),
-                ];
+                let options = if fa {
+                    [
+                        (
+                            true,
+                            "تونل (خروجی)",
+                            "ترافیک بدون قانون از تور یا سایفون خارج می‌شود",
+                            "tc-default-tunnel",
+                        ),
+                        (
+                            false,
+                            "مستقیم",
+                            "ترافیک بدون قانون تونل را دور می‌زند",
+                            "tc-default-direct",
+                        ),
+                    ]
+                } else {
+                    [
+                        (
+                            true,
+                            "Tunnel (Egress)",
+                            "Unmatched traffic exits through Tor or Psiphon",
+                            "tc-default-tunnel",
+                        ),
+                        (
+                            false,
+                            "Direct",
+                            "Unmatched traffic bypasses the tunnel",
+                            "tc-default-direct",
+                        ),
+                    ]
+                };
                 for (i, (value, title, subtitle, id)) in options.iter().enumerate() {
                     let rect = Rect::from_min_size(
                         Pos2::new(left, top + 116.0 + i as f32 * 40.0),
@@ -1527,7 +1724,11 @@ impl TorControlApp {
                 painter.text(
                     Pos2::new(left, top + 211.0),
                     Align2::LEFT_CENTER,
-                    "MIHOMO ENGINE STATUS",
+                    if fa {
+                        "وضعیت موتور میهومو"
+                    } else {
+                        "MIHOMO ENGINE STATUS"
+                    },
                     semibold(10.5),
                     rgba(TEXT_LABEL, 1.0),
                 );
@@ -1551,12 +1752,20 @@ impl TorControlApp {
                 let off_col = TEXT_HINT;
                 let engine_text = if view.tunnel_on {
                     if view.engine_restarting {
-                        "Restarting after crash (fail-closed)"
+                        if fa {
+                            "راه‌اندازی مجدد پس از کرش (بسته)"
+                        } else {
+                            "Restarting after crash (fail-closed)"
+                        }
                     } else if view.engine_running {
-                        "Running"
+                        if fa { "در حال اجرا" } else { "Running" }
+                    } else if fa {
+                        "در حال شروع / ناقص (بسته)"
                     } else {
                         "Starting / degraded (fail-closed)"
                     }
+                } else if fa {
+                    "متوقف (تونل خاموش)"
                 } else {
                     "Stopped (tunnel off)"
                 };
@@ -1571,45 +1780,69 @@ impl TorControlApp {
                     match view.active_egress.as_deref() {
                         Some("psiphon") => {
                             if view.psiphon_region.is_empty() {
-                                "Psiphon (Auto)".to_string()
+                                if fa { "سایفون (خودکار)" } else { "Psiphon (Auto)" }.to_string()
+                            } else if fa {
+                                format!("سایفون ({})", view.psiphon_region)
                             } else {
                                 format!("Psiphon ({})", view.psiphon_region)
                             }
                         }
-                        Some("tor") => "Tor exit node".to_string(),
-                        _ => "— (selecting)".to_string(),
+                        Some("tor") => {
+                            if fa { "نود خروجی تور" } else { "Tor exit node" }.to_string()
+                        }
+                        _ => {
+                            if fa { "— (در حال انتخاب)" } else { "— (selecting)" }.to_string()
+                        }
                     }
                 } else {
                     "—".to_string()
                 };
                 let tunnel_text = if view.tunnel_on {
                     if view.tunnel_pending {
-                        "ON (starting Psiphon)"
+                        if fa { "روشن (شروع سایفون)" } else { "ON (starting Psiphon)" }
+                    } else if fa {
+                        "روشن"
                     } else {
                         "ON"
                     }
                 } else if view.tunnel_pending {
-                    "Starting…"
+                    if fa { "در حال شروع…" } else { "Starting…" }
+                } else if fa {
+                    "خاموش"
                 } else {
                     "OFF"
                 };
                 let ks_text = if view.kill_switch_armed {
-                    "Armed (dynamic WFP)"
+                    if fa { "مسلح (WFP پویا)" } else { "Armed (dynamic WFP)" }
+                } else if fa {
+                    "غیرمسلح"
                 } else {
                     "Not armed"
                 };
                 let adapter_text = if view.engine_running {
-                    "TorControl · active"
+                    if fa { "TorControl · فعال" } else { "TorControl · active" }
+                } else if fa {
+                    "موجود نیست"
                 } else {
                     "Not present"
                 };
-                let rows: [(&str, &str, [f32; 3]); 5] = [
-                    ("Engine", engine_text, engine_col),
-                    ("Active egress", &egress_text, if view.tunnel_on { TEXT_MAIN } else { off_col }),
-                    ("Tunnel", tunnel_text, if view.tunnel_on || view.tunnel_pending { ok_col } else { off_col }),
-                    ("Kill switch", ks_text, if view.kill_switch_armed { ok_col } else { off_col }),
-                    ("TUN adapter", adapter_text, if view.engine_running { ok_col } else { off_col }),
-                ];
+                let rows: [(&str, &str, [f32; 3]); 5] = if fa {
+                    [
+                        ("موتور", engine_text, engine_col),
+                        ("خروجی فعال", &egress_text, if view.tunnel_on { TEXT_MAIN } else { off_col }),
+                        ("تونل", tunnel_text, if view.tunnel_on || view.tunnel_pending { ok_col } else { off_col }),
+                        ("کلید قطع", ks_text, if view.kill_switch_armed { ok_col } else { off_col }),
+                        ("آداپتور TUN", adapter_text, if view.engine_running { ok_col } else { off_col }),
+                    ]
+                } else {
+                    [
+                        ("Engine", engine_text, engine_col),
+                        ("Active egress", &egress_text, if view.tunnel_on { TEXT_MAIN } else { off_col }),
+                        ("Tunnel", tunnel_text, if view.tunnel_on || view.tunnel_pending { ok_col } else { off_col }),
+                        ("Kill switch", ks_text, if view.kill_switch_armed { ok_col } else { off_col }),
+                        ("TUN adapter", adapter_text, if view.engine_running { ok_col } else { off_col }),
+                    ]
+                };
                 for (i, (label, value, value_col)) in rows.iter().enumerate() {
                     let y = status_rect.top() + 15.0 + i as f32 * 21.0;
                     painter.text(
@@ -1635,7 +1868,11 @@ impl TorControlApp {
                     let base = rgba(bad_col, 0.95);
                     let galley = wrapped_galley(
                         ui,
-                        &format!("Last engine error: {err}"),
+                        &if fa {
+                            format!("آخرین خطای موتور: {err}")
+                        } else {
+                            format!("Last engine error: {err}")
+                        },
                         font(10.5),
                         base,
                         err_rect.width(),
@@ -1651,20 +1888,37 @@ impl TorControlApp {
                 painter.text(
                     Pos2::new(left, top + 411.0),
                     Align2::LEFT_CENTER,
-                    "RULE ORDER (highest priority first)",
+                    if fa {
+                        "ترتیب قوانین (بالاترین اولویت اول)"
+                    } else {
+                        "RULE ORDER (highest priority first)"
+                    },
                     semibold(10.5),
                     rgba(TEXT_LABEL, 1.0),
                 );
-                let order = [
-                    "1. Block domains → REJECT",
-                    "2. Direct domains → DIRECT",
-                    "3. Excluded apps → DIRECT",
-                    "4. Local / private destinations → DIRECT",
-                    "5. Internal system processes → DIRECT",
-                    "6. UDP → REJECT (Tor-only mode)",
-                    "7. Tunnel apps → Egress (Tor / Psiphon)",
-                    "8. Everything else → Default policy above",
-                ];
+                let order = if fa {
+                    [
+                        "۱. دامنه‌های مسدود → REJECT",
+                        "۲. دامنه‌های مستقیم → DIRECT",
+                        "۳. برنامه‌های مستثنی → DIRECT",
+                        "۴. مقاصد محلی / خصوصی → DIRECT",
+                        "۵. پروسه‌های داخلی سیستم → DIRECT",
+                        "۶. UDP → REJECT (حالت تور تنها)",
+                        "۷. برنامه‌های تونل → خروجی (تور / سایفون)",
+                        "۸. سایر ترافیک‌ها → سیاست پیش‌فرض بالا",
+                    ]
+                } else {
+                    [
+                        "1. Block domains → REJECT",
+                        "2. Direct domains → DIRECT",
+                        "3. Excluded apps → DIRECT",
+                        "4. Local / private destinations → DIRECT",
+                        "5. Internal system processes → DIRECT",
+                        "6. UDP → REJECT (Tor-only mode)",
+                        "7. Tunnel apps → Egress (Tor / Psiphon)",
+                        "8. Everything else → Default policy above",
+                    ]
+                };
                 for (i, line) in order.iter().enumerate() {
                     painter.text(
                         Pos2::new(left + 2.0, top + 427.0 + i as f32 * 14.2),
@@ -1675,7 +1929,7 @@ impl TorControlApp {
                     );
                 }
 
-                paint_settings_footer(&painter, left, top, view, Some("Changes are saved and applied immediately."));
+                paint_settings_footer(&painter, left, top, view, None);
             }
         }
 
@@ -1694,7 +1948,12 @@ fn paint_settings_footer(
     view: &ViewState,
     hint: Option<&str>,
 ) {
-    let hint_text = hint.unwrap_or("Changes are saved and applied immediately.");
+    let fa = view.language == "fa";
+    let hint_text = hint.unwrap_or(if fa {
+        "تغییرات ذخیره و فوراً اعمال می‌شوند."
+    } else {
+        "Changes are saved and applied immediately."
+    });
     painter.text(
         Pos2::new(left, top + 556.0),
         Align2::LEFT_CENTER,
@@ -1704,19 +1963,40 @@ fn paint_settings_footer(
     );
     let (status_text, status_color) = if view.tunnel_on && view.engine_running {
         (
-            format!("Mihomo TUN active · egress {}", tunnel_egress_label(view)),
+            if fa {
+                format!(
+                    "TUN میهومو فعال · خروجی {}",
+                    tunnel_egress_label(view, fa)
+                )
+            } else {
+                format!(
+                    "Mihomo TUN active · egress {}",
+                    tunnel_egress_label(view, fa)
+                )
+            },
             [0.36, 0.80, 0.62],
         )
     } else if view.tunnel_on {
         (
-            "Tunnel ON · fail-closed while the engine restarts".to_string(),
+            if fa {
+                "تونل روشن · بسته تا راه‌اندازی مجدد موتور".to_string()
+            } else {
+                "Tunnel ON · fail-closed while the engine restarts".to_string()
+            },
             NOTICE_ERROR,
         )
     } else if view.tunnel_pending {
-        ("Starting tunnel…".to_string(), TEXT_HINT)
+        (
+            if fa { "در حال شروع تونل…" } else { "Starting tunnel…" }.to_string(),
+            TEXT_HINT,
+        )
     } else {
         (
-            "Tunnel off · rules take effect when it is turned on".to_string(),
+            if fa {
+                "تونل خاموش · قوانین هنگام روشن شدن اعمال می‌شوند".to_string()
+            } else {
+                "Tunnel off · rules take effect when it is turned on".to_string()
+            },
             TEXT_HINT,
         )
     };
@@ -1761,6 +2041,7 @@ fn draw_settings_list(
     size: Vec2,
     items: &[String],
     empty_text: &str,
+    fa: bool,
     close: &mut bool,
 ) -> Vec<String> {
     let mut remove = Vec::new();
@@ -1819,7 +2100,11 @@ fn draw_settings_list(
         painter.text(
             Pos2::new(origin.x + size.x - 34.0, origin.y + size.y - 10.0),
             Align2::RIGHT_CENTER,
-            format!("+{} more", items.len() - max_rows),
+            if fa {
+                format!("+{} مورد دیگر", items.len() - max_rows)
+            } else {
+                format!("+{} more", items.len() - max_rows)
+            },
             font(10.0),
             rgba(TEXT_HINT, 1.0),
         );
@@ -1868,14 +2153,28 @@ fn circle_action(view: &ViewState) -> CircleAction {
     }
 }
 
-fn detail_text(view: &ViewState) -> String {
+fn detail_text(view: &ViewState, fa: bool) -> String {
     match &view.phase {
-        TorPhase::Stopped => "Tor is not running".to_string(),
+        TorPhase::Stopped => {
+            if fa { "تور در حال اجرا نیست" } else { "Tor is not running" }.to_string()
+        }
         TorPhase::Connecting { progress } => {
             if progress.is_some() {
-                "Building a private route to the Tor network…".to_string()
+                if fa {
+                    "در حال ساخت مسیر خصوصی به شبکه تور…"
+                } else {
+                    "Building a private route to the Tor network…"
+                }
+                .to_string()
             } else if view.external {
-                "Tor is already running on this PC. Waiting for it to become ready…".to_string()
+                if fa {
+                    "تور از قبل روی این سیستم در حال اجراست؛ در انتظار آماده شدن آن…"
+                } else {
+                    "Tor is already running on this PC. Waiting for it to become ready…"
+                }
+                .to_string()
+            } else if fa {
+                "در حال اجرای تور و اتصال به شبکه تور…".to_string()
             } else {
                 "Starting Tor and contacting the Tor network…".to_string()
             }
@@ -1883,12 +2182,25 @@ fn detail_text(view: &ViewState) -> String {
         TorPhase::Reconnecting { progress } => {
             if let Some(percent) = progress {
                 if *percent < 100 {
-                    format!("Tor lost its connection and is re-establishing it ({percent}%)…")
+                    if fa {
+                        format!("اتصال تور قطع شده و در حال برقراری مجدد است ({percent}%)…")
+                    } else {
+                        format!("Tor lost its connection and is re-establishing it ({percent}%)…")
+                    }
+                } else if fa {
+                    "تور در حال اجراست؛ در انتظار بازگشت پورت SOCKS…".to_string()
                 } else {
                     "Tor is running, waiting for its SOCKS port to recover…".to_string()
                 }
             } else if view.external {
-                "Tor is not answering right now. Waiting for it to recover…".to_string()
+                if fa {
+                    "تور فعلاً پاسخ نمی‌دهد؛ در انتظار اتصال مجدد…"
+                } else {
+                    "Tor is not answering right now. Waiting for it to recover…"
+                }
+                .to_string()
+            } else if fa {
+                "تور هنوز در حال اجراست؛ در انتظار بازیابی اتصال…".to_string()
             } else {
                 "Tor is still running, waiting for the connection to recover…".to_string()
             }
@@ -1896,102 +2208,244 @@ fn detail_text(view: &ViewState) -> String {
         TorPhase::Connected => {
             if view.external {
                 match view.external_pid {
-                    Some(pid) => format!(
-                        "External Tor · PID {pid} · SOCKS 127.0.0.1:{}",
-                        view.socks_port
-                    ),
-                    None => format!("External Tor · SOCKS 127.0.0.1:{}", view.socks_port),
+                    Some(pid) => {
+                        if fa {
+                            format!("تور خارجی · PID {pid} · SOCKS 127.0.0.1:{}", view.socks_port)
+                        } else {
+                            format!("External Tor · PID {pid} · SOCKS 127.0.0.1:{}", view.socks_port)
+                        }
+                    }
+                    None => {
+                        if fa {
+                            format!("تور خارجی · SOCKS 127.0.0.1:{}", view.socks_port)
+                        } else {
+                            format!("External Tor · SOCKS 127.0.0.1:{}", view.socks_port)
+                        }
+                    }
                 }
+            } else if fa {
+                format!("متصل از طریق تور · SOCKS 127.0.0.1:{}", view.socks_port)
             } else {
                 format!("Connected through Tor · SOCKS 127.0.0.1:{}", view.socks_port)
             }
         }
-        TorPhase::Stopping => "Asking Tor to shut down cleanly…".to_string(),
+        TorPhase::Stopping => {
+            if fa {
+                "در حال درخواست خاموشی تمیز تور…"
+            } else {
+                "Asking Tor to shut down cleanly…"
+            }
+            .to_string()
+        }
         TorPhase::Error(message) => message.clone(),
     }
 }
 
-fn hint_text(view: &ViewState) -> &'static str {
+fn hint_text(view: &ViewState, fa: bool) -> &'static str {
     if view.busy || matches!(view.phase, TorPhase::Stopping) {
         if view.tunnel_pending {
-            return "Starting Psiphon over Tor · please wait";
+            return if fa {
+                "در حال اجرای سایفون روی تور · لطفاً صبر کنید"
+            } else {
+                "Starting Psiphon over Tor · please wait"
+            };
         }
         if matches!(view.phase, TorPhase::Stopping) {
-            return "Stopping Tor cleanly · please wait";
+            return if fa {
+                "در حال توقف تمیز تور · لطفاً صبر کنید"
+            } else {
+                "Stopping Tor cleanly · please wait"
+            };
         }
-        return "Please wait…";
+        return if fa { "لطفاً صبر کنید…" } else { "Please wait…" };
     }
     if view.psiphon_switching {
-        return "Starting Psiphon over Tor · please wait";
+        return if fa {
+            "در حال اجرای سایفون روی تور · لطفاً صبر کنید"
+        } else {
+            "Starting Psiphon over Tor · please wait"
+        };
     }
     match &view.phase {
-        TorPhase::Stopped => "Click the circle to start Tor",
-        TorPhase::Connecting { .. } if view.external => "Click the circle to stop external Tor",
-        TorPhase::Connecting { .. } if view.owned => "Click the circle to stop",
-        TorPhase::Connecting { .. } => "Not managed by this app",
-        TorPhase::Reconnecting { .. } if view.external => "Click the circle to stop external Tor",
-        TorPhase::Reconnecting { .. } if view.owned => "Click the circle to stop Tor",
-        TorPhase::Reconnecting { .. } => "Not managed by this app",
-        TorPhase::Connected if view.owned => "Click the circle to stop Tor",
-        TorPhase::Connected => "Click the circle to stop external Tor",
-        TorPhase::Stopping => "Stopping Tor cleanly · please wait",
-        TorPhase::Error(_) if view.owned => "Click the circle to stop Tor",
-        TorPhase::Error(_) => "Click the circle to try again",
+        TorPhase::Stopped => {
+            if fa {
+                "برای روشن شدن تور روی دایره کلیک کنید"
+            } else {
+                "Click the circle to start Tor"
+            }
+        }
+        TorPhase::Connecting { .. } if view.external => {
+            if fa {
+                "برای توقف تور خارجی روی دایره کلیک کنید"
+            } else {
+                "Click the circle to stop external Tor"
+            }
+        }
+        TorPhase::Connecting { .. } if view.owned => {
+            if fa { "برای توقف روی دایره کلیک کنید" } else { "Click the circle to stop" }
+        }
+        TorPhase::Connecting { .. } => {
+            if fa { "تحت مدیریت این برنامه نیست" } else { "Not managed by this app" }
+        }
+        TorPhase::Reconnecting { .. } if view.external => {
+            if fa {
+                "برای توقف تور خارجی روی دایره کلیک کنید"
+            } else {
+                "Click the circle to stop external Tor"
+            }
+        }
+        TorPhase::Reconnecting { .. } if view.owned => {
+            if fa {
+                "برای توقف تور روی دایره کلیک کنید"
+            } else {
+                "Click the circle to stop Tor"
+            }
+        }
+        TorPhase::Reconnecting { .. } => {
+            if fa { "تحت مدیریت این برنامه نیست" } else { "Not managed by this app" }
+        }
+        TorPhase::Connected if view.owned => {
+            if fa {
+                "برای توقف تور روی دایره کلیک کنید"
+            } else {
+                "Click the circle to stop Tor"
+            }
+        }
+        TorPhase::Connected => {
+            if fa {
+                "برای توقف تور خارجی روی دایره کلیک کنید"
+            } else {
+                "Click the circle to stop external Tor"
+            }
+        }
+        TorPhase::Stopping => {
+            if fa {
+                "در حال توقف تمیز تور · لطفاً صبر کنید"
+            } else {
+                "Stopping Tor cleanly · please wait"
+            }
+        }
+        TorPhase::Error(_) if view.owned => {
+            if fa {
+                "برای توقف تور روی دایره کلیک کنید"
+            } else {
+                "Click the circle to stop Tor"
+            }
+        }
+        TorPhase::Error(_) => {
+            if fa {
+                "برای تلاش مجدد روی دایره کلیک کنید"
+            } else {
+                "Click the circle to try again"
+            }
+        }
     }
 }
 
-fn tunnel_egress_label(view: &ViewState) -> String {
+fn tunnel_egress_label(view: &ViewState, fa: bool) -> String {
     match view.active_egress.as_deref() {
         Some("psiphon") => {
             if view.psiphon_region.is_empty() {
-                "Psiphon".to_string()
+                if fa { "سایفون" } else { "Psiphon" }.to_string()
+            } else if fa {
+                format!("سایفون ({})", view.psiphon_region)
             } else {
                 format!("Psiphon ({})", view.psiphon_region)
             }
         }
-        Some("tor") => "Tor exit".to_string(),
-        _ => "starting…".to_string(),
+        Some("tor") => {
+            if fa { "خروجی تور" } else { "Tor exit" }.to_string()
+        }
+        _ => {
+            if fa { "در حال شروع…" } else { "starting…" }.to_string()
+        }
     }
 }
 
-fn proxy_subtitle(view: &ViewState, can_toggle: bool) -> String {
+fn proxy_subtitle(view: &ViewState, can_toggle: bool, fa: bool) -> String {
     if view.tunnel_on {
         if view.tunnel_pending {
-            "On · starting Psiphon over Tor…".to_string()
+            if fa {
+                "روشن · در حال اجرای سایفون روی تور…"
+            } else {
+                "On · starting Psiphon over Tor…"
+            }
+            .to_string()
         } else if view.engine_restarting {
-            "On · engine restarting (fail-closed)".to_string()
+            if fa {
+                "روشن · راه‌اندازی مجدد موتور (بسته)"
+            } else {
+                "On · engine restarting (fail-closed)"
+            }
+            .to_string()
         } else if !view.engine_running {
-            "On · engine starting (fail-closed)".to_string()
+            if fa {
+                "روشن · شروع موتور (بسته)"
+            } else {
+                "On · engine starting (fail-closed)"
+            }
+            .to_string()
+        } else if fa {
+            format!(
+                "روشن · TUN میهومو · {}",
+                tunnel_egress_label(view, fa)
+            )
         } else {
-            format!("On · Mihomo TUN · {}", tunnel_egress_label(view))
+            format!("On · Mihomo TUN · {}", tunnel_egress_label(view, fa))
         }
     } else if view.tunnel_pending {
-        "Starting Mihomo tunnel…".to_string()
+        if fa {
+            "در حال شروع تونل میهومو…"
+        } else {
+            "Starting Mihomo tunnel…"
+        }
+        .to_string()
     } else if can_toggle {
-        "Off · direct connection".to_string()
+        if fa {
+            "خاموش · اتصال مستقیم"
+        } else {
+            "Off · direct connection"
+        }
+        .to_string()
     } else if matches!(view.phase, TorPhase::Connected) {
-        "Off".to_string()
+        if fa { "خاموش" } else { "Off" }.to_string()
+    } else if fa {
+        "خاموش · ابتدا تور را وصل کنید".to_string()
     } else {
         "Off · connect Tor first".to_string()
     }
 }
 
-fn psiphon_subtitle(view: &ViewState) -> String {
+fn psiphon_subtitle(view: &ViewState, fa: bool) -> String {
     let region = if view.psiphon_region.is_empty() {
-        "Auto"
+        if fa { "خودکار" } else { "Auto" }
     } else {
         view.psiphon_region.as_str()
     };
     if view.psiphon_switching {
-        format!("On · starting ({region})…")
+        if fa {
+            format!("روشن · شروع ({region})…")
+        } else {
+            format!("On · starting ({region})…")
+        }
     } else if view.psiphon_enabled {
         if view.tunnel_on {
-            format!("On · Psiphon ({region}) over Tor")
+            if fa {
+                format!("روشن · روی تور ({region})")
+            } else {
+                format!("On · Psiphon ({region}) over Tor")
+            }
+        } else if fa {
+            "روشن · همراه تونل".to_string()
         } else {
             "On · used when tunnel is on".to_string()
         }
-    } else if view.tunnel_on {
-        "Off · Tor exit node".to_string()
+    } else if view.tunnel_on || fa {
+        if fa {
+            "خاموش · خروجی تور".to_string()
+        } else {
+            "Off · Tor exit node".to_string()
+        }
     } else {
         "Off · Tor exit when tunnel on".to_string()
     }
