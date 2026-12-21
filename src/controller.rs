@@ -862,7 +862,24 @@ impl Controller {
         } else {
             self.verified_external_tor_pid()
         };
+
+        // One click on the circle always shuts down the whole app-owned egress stack first:
+        // the tunnel (Mihomo TUN), the kill switch and Psiphon. This must happen even when the
+        // listening Tor is not owned or verifiable by this app, so stopping can never be a no-op
+        // while the tunnel stack is still active.
+        let had_stack = self.tunnel_on
+            || self.pending_enable.is_some()
+            || self.engine.is_some()
+            || self.kill_switch.is_some()
+            || self.psiphon.is_some();
+        if had_stack {
+            self.disable_tunnel(None, false);
+        }
+
         if !owned && external_pid.is_none() {
+            if had_stack {
+                self.publish(true);
+            }
             return;
         }
 
@@ -2278,12 +2295,8 @@ impl Controller {
             let ok = tor::socks_handshake(self.cfg.socks_port, HANDSHAKE_TIMEOUT);
             let done = Instant::now();
             self.ext_next_handshake = Some(done + HANDSHAKE_INTERVAL);
-            self.ext_handshake_ok = ok;
             if ok {
-                newly_detected = self.ext_last_answer.is_none();
-                self.ext_last_answer = Some(done);
-                self.external_active = true;
-                self.external_pid = tor::pids_listening_on(self.cfg.socks_port)
+                let verified_pid = tor::pids_listening_on(self.cfg.socks_port)
                     .into_iter()
                     .find(|pid| tor::pid_matches_exe(*pid, &self.cfg.tor_exe))
                     .or_else(|| {
@@ -2291,6 +2304,28 @@ impl Controller {
                             .into_iter()
                             .next()
                     });
+                if let Some(pid) = verified_pid {
+                    self.ext_handshake_ok = true;
+                    newly_detected = self.ext_last_answer.is_none();
+                    self.ext_last_answer = Some(done);
+                    self.external_active = true;
+                    self.external_pid = Some(pid);
+                } else {
+                    // Some other process answers on the SOCKS port (for example a different Tor
+                    // installation). It is not the Tor executable this app manages, so it must
+                    // never be reported as connected or adopted as an external instance.
+                    self.ext_handshake_ok = false;
+                    self.ext_last_answer = None;
+                    self.external_active = false;
+                    self.external_pid = None;
+                    self.ext_ready = false;
+                    self.ext_ever_ready = false;
+                    self.ext_ready_fail_streak = 0;
+                    self.ext_next_ready = None;
+                    return TorPhase::Stopped;
+                }
+            } else {
+                self.ext_handshake_ok = false;
             }
         }
 

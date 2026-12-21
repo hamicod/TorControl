@@ -20,8 +20,10 @@ pub const DEFAULT_TOR_EXE: &str =
 pub const DEFAULT_TORRC: &str =
     r"C:\NetworkAudit\Personal-Network-Infrastructure\configs\tor\torrc-active.conf";
 
-/// Fallback SOCKS5 port if the torrc does not specify an explicit one.
-pub const DEFAULT_SOCKS_PORT: u16 = 19050;
+/// Default SOCKS5 port used by the bundled Tor. Kept separate from the legacy external Tor
+/// configuration (19050) so the two can run side by side without the app adopting the other
+/// instance as its own.
+pub const DEFAULT_SOCKS_PORT: u16 = 19060;
 
 /// Localhost port held for the lifetime of the process to prevent two app instances.
 pub const INSTANCE_LOCK_PORT: u16 = 19071;

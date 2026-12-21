@@ -26,7 +26,7 @@ copy is absent or a test override is set.
   `%APPDATA%\TorControl\torrc-portable.conf` on each launch:
   * `DataDirectory` / app log live under `%APPDATA%\TorControl\tor\` (created on demand);
   * `GeoIPFile` / `GeoIPv6File` point at the bundled Tor folder;
-  * `SocksPort 127.0.0.1:<port>` (default 19050, test override `TOR_CONTROL_SOCKS_PORT`);
+  * `SocksPort 127.0.0.1:<port>` (default 19060, test override `TOR_CONTROL_SOCKS_PORT`);
   * `tor\torrc-extra.conf` is appended if present.
   Tor's notice log path is passed via `--Log "notice file <forward-slash path>"` on the command
   line because Tor's `Log` directive does not accept quoted paths with spaces.
