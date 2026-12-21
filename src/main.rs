@@ -368,6 +368,10 @@ struct TorControlApp {
     log_rows: Vec<String>,
     log_text: String,
     log_copied_at: Option<Instant>,
+    /// Per-file byte offset set by the clear button ([tor, psiphon, app]) - only bytes
+    /// written after the offset are shown. The files themselves are never touched.
+    log_clear_after: [Option<u64>; 3],
+    log_loaded: bool,
     log_refresh: Instant,
     tor_log: PathBuf,
     psiphon_log: PathBuf,
@@ -431,6 +435,8 @@ impl TorControlApp {
             log_rows: Vec::new(),
             log_text: String::new(),
             log_copied_at: None,
+            log_clear_after: [None; 3],
+            log_loaded: false,
             log_refresh: Instant::now(),
             tor_log,
             psiphon_log,
@@ -504,13 +510,17 @@ impl TorControlApp {
         let text = match self.log_source {
             0 => format!(
                 "===== tor.log =====\n{}\n\n===== psiphon.log =====\n{}",
-                tail_text(&self.tor_log, 240),
-                tail_text(&self.psiphon_log, 120),
+                tail_text(&self.tor_log, self.log_clear_after[0], 240),
+                tail_text(&self.psiphon_log, self.log_clear_after[1], 120),
             ),
-            _ => format!("===== app.log =====\n{}", tail_text(&self.app_log, 300)),
+            _ => format!(
+                "===== app.log =====\n{}",
+                tail_text(&self.app_log, self.log_clear_after[2], 300)
+            ),
         };
         self.log_rows = wrap_log_rows(&text.replace('\t', "    "), LOG_ROW_CHARS, LOG_MAX_ROWS);
         self.log_text = text;
+        self.log_loaded = true;
     }
 
     fn initiate_shutdown(&mut self) {
@@ -1701,8 +1711,10 @@ impl TorControlApp {
             }
             3 => {
                 // ---- Logs: Tor · Psiphon | App -------------------------------------------------
-                let copy_w = 58.0;
-                let sub_w = (width - copy_w - 16.0) / 2.0;
+                let icon_w = 26.0;
+                let icon_gap = 6.0;
+                let tools_w = icon_w * 2.0 + icon_gap;
+                let sub_w = (width - tools_w - 16.0) / 2.0;
                 let sub_labels = if fa {
                     ["تور · سایفون", "برنامه"]
                 } else {
@@ -1723,7 +1735,7 @@ impl TorControlApp {
                     if resp.clicked() && !selected {
                         self.log_source = i;
                         self.log_pin_bottom = true;
-                        self.log_rows.clear();
+                        self.log_loaded = false;
                     }
                     let fill = if selected {
                         [30.0 / 255.0, 74.0 / 255.0, 64.0 / 255.0]
@@ -1761,78 +1773,38 @@ impl TorControlApp {
                     }
                 }
 
-                // Copy the whole visible log text to the clipboard.
+                // Copy the visible log text / clear the view up to the current end of the files.
                 let copy_rect = Rect::from_min_size(
-                    Pos2::new(right - copy_w, top + 96.0),
-                    Vec2::new(copy_w, 26.0),
+                    Pos2::new(right - icon_w * 2.0 - icon_gap, top + 96.0),
+                    Vec2::splat(icon_w),
                 );
-                let copy_resp = ui.interact(
-                    copy_rect,
-                    egui::Id::unique("tc-log-copy"),
-                    Sense::click(),
+                let clear_rect = Rect::from_min_size(
+                    Pos2::new(right - icon_w, top + 96.0),
+                    Vec2::splat(icon_w),
                 );
-                if copy_resp.clicked() {
-                    ui.ctx().copy_text(self.log_text.clone());
-                    self.log_copied_at = Some(Instant::now());
-                }
                 let copied = self
                     .log_copied_at
                     .map_or(false, |t| t.elapsed() < Duration::from_secs(2));
-                let copy_hover = copy_resp.hovered();
-                painter.rect_filled(
-                    copy_rect,
-                    CornerRadius::same(9),
-                    rgba(
-                        if copied {
-                            [30.0 / 255.0, 74.0 / 255.0, 64.0 / 255.0]
-                        } else {
-                            mix(PANEL_F, PANEL_HOVER_F, if copy_hover { 1.0 } else { 0.0 })
-                        },
-                        1.0,
-                    ),
-                );
-                painter.rect_stroke(
-                    copy_rect,
-                    CornerRadius::same(9),
-                    Stroke::new(
-                        1.0,
-                        rgba(
-                            if copied {
-                                [0.24, 0.72, 0.58]
-                            } else {
-                                mix(PANEL_BORDER_F, PANEL_BORDER_HOVER_F, if copy_hover { 1.0 } else { 0.0 })
-                            },
-                            1.0,
-                        ),
-                    ),
-                    StrokeKind::Inside,
-                );
-                paint_text(&painter,
-                    copy_rect.center(),
-                    Align2::CENTER_CENTER,
-                    if copied {
-                        if fa { "کپی شد" } else { "Copied" }
-                    } else if fa {
-                        "کپی"
-                    } else {
-                        "Copy"
-                    },
-                    semibold(11.0),
-                    rgba(
-                        if copied {
-                            [0.72, 0.95, 0.87]
-                        } else {
-                            mix(TEXT_DETAIL, TEXT_MAIN, if copy_hover { 1.0 } else { 0.35 })
-                        },
-                        1.0,
-                    ),
-                );
-                if copy_hover {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if paint_icon_button(ui, &painter, copy_rect, "tc-log-copy", copied, paint_copy_icon)
+                {
+                    ui.ctx().copy_text(self.log_text.clone());
+                    self.log_copied_at = Some(Instant::now());
+                }
+                if paint_icon_button(ui, &painter, clear_rect, "tc-log-clear", false, paint_clear_icon)
+                {
+                    match self.log_source {
+                        0 => {
+                            self.log_clear_after[0] = Some(file_len(&self.tor_log));
+                            self.log_clear_after[1] = Some(file_len(&self.psiphon_log));
+                        }
+                        _ => self.log_clear_after[2] = Some(file_len(&self.app_log)),
+                    }
+                    self.log_loaded = false;
+                    self.log_pin_bottom = true;
                 }
 
                 // Re-read the files at most once per second (or right after a source switch).
-                if self.log_rows.is_empty() || self.log_refresh.elapsed() >= Duration::from_secs(1) {
+                if !self.log_loaded || self.log_refresh.elapsed() >= Duration::from_secs(1) {
                     self.reload_logs();
                 }
 
@@ -2829,15 +2801,21 @@ const LOG_ROW_CHARS: usize = 48;
 /// Upper bound on rows kept in memory for the log viewer.
 const LOG_MAX_ROWS: usize = 2400;
 
-/// Last `max_lines` lines of a log file (reads at most the final 256 KiB).
-fn tail_text(path: &Path, max_lines: usize) -> String {
+/// Last `max_lines` lines of a log file (reads at most the final 256 KiB). When
+/// `since` is given, only bytes written after that offset are considered.
+fn tail_text(path: &Path, since: Option<u64>, max_lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return format!("(no file yet: {})", path.display());
     };
     const CAP: u64 = 256 * 1024;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(CAP);
+    // A shrunk file (Tor restarted and recreated its log) drops the old cutoff.
+    let floor = match since {
+        Some(offset) if offset <= len => offset,
+        _ => 0,
+    };
+    let start = len.saturating_sub(CAP).max(floor);
     if file.seek(SeekFrom::Start(start)).is_err() {
         return format!("(cannot read {})", path.display());
     }
@@ -2846,8 +2824,8 @@ fn tail_text(path: &Path, max_lines: usize) -> String {
         return format!("(cannot read {})", path.display());
     }
     let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if start > 0 {
-        // The first line is probably cut in half - drop it.
+    if start > 0 && start != floor {
+        // We cut into a line - drop the partial first line.
         if let Some(pos) = text.find('\n') {
             text.drain(..=pos);
         }
@@ -2885,6 +2863,116 @@ fn wrap_log_rows(text: &str, max_chars: usize, max_rows: usize) -> Vec<String> {
         }
     }
     rows
+}
+
+/// Size of a log file in bytes (0 when it does not exist).
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Square icon button in the same style as the settings tabs. Returns true when clicked.
+fn paint_icon_button(
+    ui: &mut egui::Ui,
+    painter: &Painter,
+    rect: Rect,
+    id: &str,
+    active: bool,
+    icon: fn(&Painter, Pos2, Color32),
+) -> bool {
+    let resp = ui.interact(rect, egui::Id::unique(id), Sense::click());
+    let hover = resp.hovered();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(9),
+        rgba(
+            if active {
+                [30.0 / 255.0, 74.0 / 255.0, 64.0 / 255.0]
+            } else {
+                mix(PANEL_F, PANEL_HOVER_F, if hover { 1.0 } else { 0.0 })
+            },
+            1.0,
+        ),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(
+            1.0,
+            rgba(
+                if active {
+                    [0.24, 0.72, 0.58]
+                } else {
+                    mix(PANEL_BORDER_F, PANEL_BORDER_HOVER_F, if hover { 1.0 } else { 0.0 })
+                },
+                1.0,
+            ),
+        ),
+        StrokeKind::Inside,
+    );
+    let color = rgba(
+        if active {
+            [0.72, 0.95, 0.87]
+        } else {
+            mix(TEXT_DETAIL, TEXT_MAIN, if hover { 1.0 } else { 0.35 })
+        },
+        1.0,
+    );
+    icon(painter, rect.center(), color);
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// Two overlapping sheets - the usual "copy" glyph.
+fn paint_copy_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let back = Rect::from_min_size(center + Vec2::new(-5.0, -6.0), Vec2::new(8.0, 9.5));
+    let front = Rect::from_min_size(center + Vec2::new(-1.0, -1.5), Vec2::new(8.0, 9.5));
+    painter.rect_stroke(
+        back,
+        CornerRadius::same(2),
+        Stroke::new(1.2, color),
+        StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        front,
+        CornerRadius::same(2),
+        Stroke::new(1.2, color),
+        StrokeKind::Inside,
+    );
+}
+
+/// Trash can - "clear" glyph.
+fn paint_clear_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let lid_y = center.y - 4.5;
+    let half_w = 4.6;
+    painter.line_segment(
+        [Pos2::new(center.x - 2.0, lid_y - 2.4), Pos2::new(center.x + 2.0, lid_y - 2.4)],
+        Stroke::new(1.2, color),
+    );
+    painter.line_segment(
+        [Pos2::new(center.x - half_w - 1.0, lid_y), Pos2::new(center.x + half_w + 1.0, lid_y)],
+        Stroke::new(1.2, color),
+    );
+    let body = Rect::from_min_max(
+        Pos2::new(center.x - half_w, lid_y + 1.6),
+        Pos2::new(center.x + half_w, lid_y + 10.4),
+    );
+    painter.rect_stroke(
+        body,
+        CornerRadius::same(2),
+        Stroke::new(1.2, color),
+        StrokeKind::Inside,
+    );
+    for dx in [-1.6, 1.6] {
+        painter.line_segment(
+            [
+                Pos2::new(center.x + dx, lid_y + 4.2),
+                Pos2::new(center.x + dx, lid_y + 7.8),
+            ],
+            Stroke::new(1.0, color),
+        );
+    }
 }
 
 fn wrapped_galley(
