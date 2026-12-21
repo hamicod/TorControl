@@ -1,0 +1,40 @@
+[package]
+name = "tor-control"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal controller for the existing Tor daemon and the Windows system proxy"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "tor-control"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_Networking_WinInet",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_System_Rpc",
+    "Win32_Security",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

@@ -1,0 +1,9 @@
+* text=auto
+*.exe binary
+*.dll binary
+*.ico binary
+*.png binary
+*.rgba binary
+*.bin binary
+vendor/tor/geoip binary
+vendor/tor/geoip6 binary
