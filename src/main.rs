@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod admin;
+mod bidi;
 mod config;
 mod controller;
 mod engine;
@@ -739,7 +740,7 @@ impl TorControlApp {
         );
 
         // Header + settings gear
-        painter.text(
+        paint_text(&painter,
             Pos2::new(cx, card.top() + 28.0),
             Align2::CENTER_CENTER,
             "TOR CONTROL",
@@ -777,35 +778,35 @@ impl TorControlApp {
         let col_x = [cx - 112.0, cx, cx + 112.0];
         let speed_y = card.top() + 236.0;
         let vol_y = card.top() + 255.0;
-        painter.text(
+        paint_text(&painter,
             Pos2::new(col_x[0], speed_y),
             Align2::CENTER_CENTER,
             format!("↓ {}", format_speed(self.speed_down)),
             semibold(13.0),
             stat_speed,
         );
-        painter.text(
+        paint_text(&painter,
             Pos2::new(col_x[0], vol_y),
             Align2::CENTER_CENTER,
             format_bytes(down),
             font(11.0),
             stat_vol,
         );
-        painter.text(
+        paint_text(&painter,
             Pos2::new(col_x[1], speed_y),
             Align2::CENTER_CENTER,
             format!("↑ {}", format_speed(self.speed_up)),
             semibold(13.0),
             stat_speed,
         );
-        painter.text(
+        paint_text(&painter,
             Pos2::new(col_x[1], vol_y),
             Align2::CENTER_CENTER,
             format_bytes(up),
             font(11.0),
             stat_vol,
         );
-        painter.text(
+        paint_text(&painter,
             Pos2::new(col_x[2], speed_y),
             Align2::CENTER_CENTER,
             format!("Σ {}", format_bytes(down.saturating_add(up))),
@@ -857,7 +858,7 @@ impl TorControlApp {
                 if fa { "خطای تور" } else { "Tor Error" }
             }
         };
-        painter.text(
+        paint_text(&painter,
             Pos2::new(cx, card.top() + 296.0),
             Align2::CENTER_CENTER,
             status,
@@ -878,7 +879,7 @@ impl TorControlApp {
         painter.galley(Pos2::new(detail_x, detail_y), detail_galley, detail_color);
 
         // Hint
-        painter.text(
+        paint_text(&painter,
             Pos2::new(cx, card.top() + 387.0),
             Align2::CENTER_CENTER,
             hint_text(&view, fa),
@@ -937,14 +938,11 @@ impl TorControlApp {
         } else {
             mix(TEXT_DETAIL, TEXT_MAIN, pill_h)
         };
-        painter.text(
+        let region_pill_text = region_label(&view, fa);
+        paint_text(&painter,
             Pos2::new(region_pill.left() + 10.0, region_pill.center().y - 0.5),
             Align2::LEFT_CENTER,
-            if view.psiphon_region.is_empty() {
-                if fa { "خودکار" } else { "Auto" }
-            } else {
-                view.psiphon_region.as_str()
-            },
+            region_pill_text.as_str(),
             semibold(11.0),
             rgba(pill_text, pill_fade),
         );
@@ -1100,7 +1098,7 @@ impl TorControlApp {
                 } else {
                     mix(TEXT_DETAIL, TEXT_MAIN, if hovered { 1.0 } else { 0.0 })
                 };
-                clipped.text(
+                paint_text(&clipped,
                     Pos2::new(row.left() + 9.0, row.center().y - 0.5),
                     Align2::LEFT_CENTER,
                     code_text,
@@ -1108,7 +1106,7 @@ impl TorControlApp {
                     rgba(code_col, 1.0),
                 );
                 if !name_text.is_empty() {
-                    clipped.text(
+                    paint_text(&clipped,
                         Pos2::new(row.left() + 48.0, row.center().y - 0.5),
                         Align2::LEFT_CENTER,
                         name_text,
@@ -1202,7 +1200,7 @@ impl TorControlApp {
         let top = card.top();
         let width = right - left;
 
-        painter.text(
+        paint_text(&painter,
             Pos2::new(left, top + 32.0),
             Align2::LEFT_CENTER,
             if fa { "تنظیمات" } else { "Settings" },
@@ -1248,7 +1246,7 @@ impl TorControlApp {
                 Stroke::new(1.0, rgba(border, 1.0)),
                 StrokeKind::Inside,
             );
-            painter.text(
+            paint_text(&painter,
                 rect.center(),
                 Align2::CENTER_CENTER,
                 label,
@@ -1327,7 +1325,7 @@ impl TorControlApp {
             } else {
                 mix(TEXT_DETAIL, TEXT_MAIN, if hover { 1.0 } else { 0.35 })
             };
-            painter.text(
+            paint_text(&painter,
                 rect.center(),
                 Align2::CENTER_CENTER,
                 *label,
@@ -1347,7 +1345,7 @@ impl TorControlApp {
         match tab {
             0 => {
                 // ---- Tunnel apps -------------------------------------------------------------
-                painter.text(
+                paint_text(&painter,
                     Pos2::new(left, top + 102.0),
                     Align2::LEFT_CENTER,
                     if fa {
@@ -1402,7 +1400,7 @@ impl TorControlApp {
                 }
 
                 // ---- Excluded apps ----------------------------------------------------------
-                painter.text(
+                paint_text(&painter,
                     Pos2::new(left, top + 324.0),
                     Align2::LEFT_CENTER,
                     if fa {
@@ -1478,7 +1476,7 @@ impl TorControlApp {
             }
             1 => {
                 // ---- Direct domains ---------------------------------------------------------
-                painter.text(
+                paint_text(&painter,
                     Pos2::new(left, top + 102.0),
                     Align2::LEFT_CENTER,
                     if fa {
@@ -1533,7 +1531,7 @@ impl TorControlApp {
                 }
 
                 // ---- Block domains ----------------------------------------------------------
-                painter.text(
+                paint_text(&painter,
                     Pos2::new(left, top + 324.0),
                     Align2::LEFT_CENTER,
                     if fa {
@@ -1609,7 +1607,7 @@ impl TorControlApp {
             }
             _ => {
                 // ---- Default policy ---------------------------------------------------------
-                painter.text(
+                paint_text(&painter,
                     Pos2::new(left, top + 102.0),
                     Align2::LEFT_CENTER,
                     if fa {
@@ -1701,14 +1699,14 @@ impl TorControlApp {
                     } else {
                         mix(TEXT_DETAIL, TEXT_MAIN, if hover { 1.0 } else { 0.45 })
                     };
-                    painter.text(
+                    paint_text(&painter,
                         Pos2::new(rect.left() + 34.0, rect.center().y - 6.5),
                         Align2::LEFT_CENTER,
                         *title,
                         semibold(12.5),
                         rgba(title_col, 1.0),
                     );
-                    painter.text(
+                    paint_text(&painter,
                         Pos2::new(rect.left() + 34.0, rect.center().y + 7.0),
                         Align2::LEFT_CENTER,
                         *subtitle,
@@ -1721,7 +1719,7 @@ impl TorControlApp {
                 }
 
                 // ---- Engine status ---------------------------------------------------------
-                painter.text(
+                paint_text(&painter,
                     Pos2::new(left, top + 211.0),
                     Align2::LEFT_CENTER,
                     if fa {
@@ -1779,12 +1777,10 @@ impl TorControlApp {
                 let egress_text = if view.tunnel_on {
                     match view.active_egress.as_deref() {
                         Some("psiphon") => {
-                            if view.psiphon_region.is_empty() {
-                                if fa { "سایفون (خودکار)" } else { "Psiphon (Auto)" }.to_string()
-                            } else if fa {
-                                format!("سایفون ({})", view.psiphon_region)
+                            if fa {
+                                format!("سایفون ({})", region_label(&view, true))
                             } else {
-                                format!("Psiphon ({})", view.psiphon_region)
+                                format!("Psiphon ({})", region_label(&view, false))
                             }
                         }
                         Some("tor") => {
@@ -1845,14 +1841,14 @@ impl TorControlApp {
                 };
                 for (i, (label, value, value_col)) in rows.iter().enumerate() {
                     let y = status_rect.top() + 15.0 + i as f32 * 21.0;
-                    painter.text(
+                    paint_text(&painter,
                         Pos2::new(status_rect.left() + 12.0, y),
                         Align2::LEFT_CENTER,
                         *label,
                         font(11.0),
                         rgba(TEXT_LABEL, 1.0),
                     );
-                    painter.text(
+                    paint_text(&painter,
                         Pos2::new(status_rect.left() + 92.0, y),
                         Align2::LEFT_CENTER,
                         *value,
@@ -1885,7 +1881,7 @@ impl TorControlApp {
                 }
 
                 // ---- Rule order ------------------------------------------------------------
-                painter.text(
+                paint_text(&painter,
                     Pos2::new(left, top + 411.0),
                     Align2::LEFT_CENTER,
                     if fa {
@@ -1920,7 +1916,7 @@ impl TorControlApp {
                     ]
                 };
                 for (i, line) in order.iter().enumerate() {
-                    painter.text(
+                    paint_text(&painter,
                         Pos2::new(left + 2.0, top + 427.0 + i as f32 * 14.2),
                         Align2::LEFT_CENTER,
                         *line,
@@ -1954,7 +1950,7 @@ fn paint_settings_footer(
     } else {
         "Changes are saved and applied immediately."
     });
-    painter.text(
+    paint_text(&painter,
         Pos2::new(left, top + 556.0),
         Align2::LEFT_CENTER,
         hint_text,
@@ -2000,7 +1996,7 @@ fn paint_settings_footer(
             TEXT_HINT,
         )
     };
-    painter.text(
+    paint_text(&painter,
         Pos2::new(left, top + 580.0),
         Align2::LEFT_CENTER,
         status_text,
@@ -2021,7 +2017,7 @@ fn paint_text_button(ui: &mut egui::Ui, painter: &Painter, rect: Rect, label: &s
         Stroke::new(1.0, rgba(PANEL_BORDER_F, 1.0)),
         StrokeKind::Inside,
     );
-    painter.text(
+    paint_text(&painter,
         rect.center(),
         Align2::CENTER_CENTER,
         label,
@@ -2054,7 +2050,7 @@ fn draw_settings_list(
         StrokeKind::Inside,
     );
     if items.is_empty() {
-        painter.text(
+        paint_text(&painter,
             Pos2::new(origin.x + 10.0, origin.y + 13.0),
             Align2::LEFT_CENTER,
             empty_text,
@@ -2068,7 +2064,7 @@ fn draw_settings_list(
     for (i, item) in items.iter().take(max_rows).enumerate() {
         let y = origin.y + 4.0 + i as f32 * row_h;
         let row_center_y = y + row_h * 0.5 - 2.0;
-        painter.text(
+        paint_text(&painter,
             Pos2::new(origin.x + 10.0, row_center_y),
             Align2::LEFT_CENTER,
             item,
@@ -2097,7 +2093,7 @@ fn draw_settings_list(
         }
     }
     if items.len() > max_rows {
-        painter.text(
+        paint_text(&painter,
             Pos2::new(origin.x + size.x - 34.0, origin.y + size.y - 10.0),
             Align2::RIGHT_CENTER,
             if fa {
@@ -2342,15 +2338,25 @@ fn hint_text(view: &ViewState, fa: bool) -> &'static str {
     }
 }
 
+fn region_label(view: &ViewState, fa: bool) -> String {
+    if view.psiphon_region.is_empty() {
+        return if fa { "خودکار" } else { "Auto" }.to_string();
+    }
+    if fa {
+        if let Some(name) = i18n::country_name(&view.psiphon_region, true) {
+            return name.to_string();
+        }
+    }
+    view.psiphon_region.clone()
+}
+
 fn tunnel_egress_label(view: &ViewState, fa: bool) -> String {
     match view.active_egress.as_deref() {
         Some("psiphon") => {
-            if view.psiphon_region.is_empty() {
-                if fa { "سایفون" } else { "Psiphon" }.to_string()
-            } else if fa {
-                format!("سایفون ({})", view.psiphon_region)
+            if fa {
+                format!("سایفون ({})", region_label(view, true))
             } else {
-                format!("Psiphon ({})", view.psiphon_region)
+                format!("Psiphon ({})", region_label(view, false))
             }
         }
         Some("tor") => {
@@ -2417,11 +2423,7 @@ fn proxy_subtitle(view: &ViewState, can_toggle: bool, fa: bool) -> String {
 }
 
 fn psiphon_subtitle(view: &ViewState, fa: bool) -> String {
-    let region = if view.psiphon_region.is_empty() {
-        if fa { "خودکار" } else { "Auto" }
-    } else {
-        view.psiphon_region.as_str()
-    };
+    let region = region_label(view, fa);
     if view.psiphon_switching {
         if fa {
             format!("روشن · شروع ({region})…")
@@ -2475,7 +2477,7 @@ fn paint_panel(
     );
     let text_x = panel.left() + 18.0;
     let title_color = mix(TEXT_MAIN, TEXT_HINT, 0.62 * dim);
-    painter.text(
+    paint_text(&painter,
         Pos2::new(text_x, panel.center().y - 10.5),
         Align2::LEFT_CENTER,
         title,
@@ -2483,7 +2485,7 @@ fn paint_panel(
         rgba(title_color, 1.0),
     );
     let subtitle_color = mix(TEXT_DETAIL, TEXT_HINT, 0.50 * dim);
-    painter.text(
+    paint_text(&painter,
         Pos2::new(text_x, panel.center().y + 10.0),
         Align2::LEFT_CENTER,
         subtitle,
@@ -2500,10 +2502,32 @@ fn wrapped_galley(
     width: f32,
     max_rows: usize,
 ) -> Arc<Galley> {
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font_id, color, width);
-    job.halign = egui::Align::Center;
-    job.wrap.max_rows = max_rows.max(1);
+    let job = bidi::layout_job(text, font_id, color, width, egui::Align::Center, max_rows);
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// Bidi-aware replacement for `Painter::text` (see `bidi`): same signature and anchoring, but
+/// Latin/number tokens inside a Persian line are laid out as their own left-to-right sections.
+fn paint_text(
+    painter: &Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: impl ToString,
+    font_id: FontId,
+    text_color: Color32,
+) -> Rect {
+    let job = bidi::layout_job(
+        &text.to_string(),
+        font_id,
+        text_color,
+        f32::INFINITY,
+        egui::Align::LEFT,
+        usize::MAX,
+    );
+    let galley = painter.layout_job(job);
+    let rect = anchor.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, text_color);
+    rect
 }
 
 /// Triangle fan with a linear radial gradient (center vertex → outer ring).
@@ -2686,7 +2710,7 @@ fn paint_circle(
                         sweep,
                         Stroke::new(4.2, arc_color),
                     );
-                    painter.text(
+                    paint_text(&painter,
                         center,
                         Align2::CENTER_CENTER,
                         format!("{percent}%"),

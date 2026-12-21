@@ -224,6 +224,66 @@ pub fn localize_notice(text: &str, fa: bool) -> String {
             "Could not restart Psiphon: ",
             "راه‌اندازی مجدد سایفون ممکن نشد: ",
         ),
+        (
+            "Tunnel start cancelled; Psiphon was stopped and direct networking was kept.",
+            "شروع تونل لغو شد؛ سایفون متوقف و شبکه مستقیم حفظ شد.",
+        ),
+        (
+            "Tunnel engine from the previous session is still active; fail-closed kill switch re-armed.",
+            "موتور تونل از نشست قبلی هنوز فعال است؛ کلید قطع بسته دوباره مسلح شد.",
+        ),
+        (
+            "The engine from the previous session was stopped because fail-closed protection could not be restored (",
+            "موتور نشست قبلی متوقف شد چون حفاظت بسته بازگردانده نشد (",
+        ),
+        (
+            "). Network is direct; turn the tunnel on again.",
+            "). شبکه مستقیم است؛ تونل را دوباره روشن کنید.",
+        ),
+        (
+            "External Tor could not be verified as the configured Tor on the SOCKS port; nothing was stopped.",
+            "تأیید نشد که تور خارجی همان تور پیکربندی‌شده روی پورت SOCKS است؛ هیچ چیز متوقف نشد.",
+        ),
+        (
+            "Mihomo engine is not running",
+            "موتور میهومو در حال اجرا نیست",
+        ),
+        (
+            "Settings saved, but applying them to Mihomo failed: ",
+            "تنظیمات ذخیره شد، اما اعمال آن روی میهومو ناموفق بود: ",
+        ),
+        (
+            "Another Tor instance",
+            "نمونه دیگری از تور",
+        ),
+        (
+            " is already running on 127.0.0.1:",
+            " از قبل روی 127.0.0.1:",
+        ),
+        (
+            ". Use the circle or tray 'Stop Tor' first; Tor is never duplicated.",
+            ". ابتدا با دایره یا گزینه «توقف تور» در ترِی آن را ببندید؛ تور هرگز تکراری اجرا نمی‌شود.",
+        ),
+        (
+            "Psiphon exited before connecting (",
+            "سایفون پیش از اتصال خارج شد (",
+        ),
+        (
+            "Psiphon is not running.",
+            "سایفون در حال اجرا نیست.",
+        ),
+        (
+            "Psiphon did not connect through Tor in time.",
+            "سایفون در زمان مقرر از طریق تور متصل نشد.",
+        ),
+        (
+            "Could not save settings: ",
+            "ذخیره تنظیمات ممکن نشد: ",
+        ),
+        (
+            "Warning: could not save app state: ",
+            "هشدار: ذخیره وضعیت برنامه ممکن نشد: ",
+        ),
     ];
     for (en, fa_text) in pairs {
         if out.contains(en) {
