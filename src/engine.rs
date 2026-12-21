@@ -845,6 +845,40 @@ impl Engine {
         Some(delta)
     }
 
+    /// Aggregates the bytes of currently open connections per process, biggest first.
+    /// Used for the periodic traffic report in the application log.
+    pub fn top_consumers(&mut self, limit: usize) -> Option<Vec<(String, u64, u64)>> {
+        let resp = self.api.request("GET", "/connections", None, API_TIMEOUT).ok()?;
+        let json: Value = serde_json::from_slice(&resp.body).ok()?;
+        let mut map: std::collections::HashMap<String, (u64, u64)> =
+            std::collections::HashMap::new();
+        for conn in json.get("connections")?.as_array()? {
+            let meta = conn.get("metadata");
+            let name = meta
+                .and_then(|m| m.get("process"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    meta.and_then(|m| m.get("processPath"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| p.rsplit(['\\', '/']).next())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "?".to_string());
+            let down = conn.get("download").and_then(Value::as_u64).unwrap_or(0);
+            let up = conn.get("upload").and_then(Value::as_u64).unwrap_or(0);
+            let entry = map.entry(name).or_insert((0, 0));
+            entry.0 += down;
+            entry.1 += up;
+        }
+        let mut list: Vec<(String, u64, u64)> =
+            map.into_iter().map(|(n, (d, u))| (n, d, u)).collect();
+        list.sort_by_key(|(_, d, u)| std::cmp::Reverse(d + u));
+        list.truncate(limit);
+        Some(list)
+    }
+
     pub fn health(&mut self) -> Health {
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {

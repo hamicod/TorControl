@@ -182,6 +182,11 @@ impl AppConfig {
     pub fn tor_log_file(&self) -> PathBuf {
         self.state_dir.join("tor").join("tor.log")
     }
+
+    /// Application event log (startup, commands, phases, notices) shown in the Logs tab.
+    pub fn app_log_file(&self) -> PathBuf {
+        self.state_dir.join("app.log")
+    }
 }
 
 /// Writes the managed portable torrc used with the bundled Tor. All writable paths (DataDirectory,

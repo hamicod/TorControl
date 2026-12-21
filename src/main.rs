@@ -8,9 +8,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod admin;
+mod applog;
 mod bidi;
 mod config;
 mod controller;
+mod egress;
 mod engine;
 mod i18n;
 mod killswitch;
@@ -24,6 +26,7 @@ mod winproxy;
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -161,6 +164,12 @@ fn install_fonts(ctx: &egui::Context) {
         } else {
             proportional.insert(1, "tahoma-fallback".to_owned());
         }
+        // The log viewer uses the monospace family; give it the same Persian fallback.
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("tahoma-fallback".to_owned());
     }
     let bold_face = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
         .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf"));
@@ -207,15 +216,35 @@ fn configure(ctx: &egui::Context) {
 // ---------------------------------------------------------------------------------------------
 
 fn main() {
+    // Load the config first so the application log lives in the per-user state directory.
+    let cfg = AppConfig::load();
+    applog::init(cfg.app_log_file());
+    applog::alog!(
+        "app start: version {} (pid {})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
+    applog::alog!(
+        "state dir: {} · socks port {} · tor {}",
+        cfg.state_dir.display(),
+        cfg.socks_port,
+        cfg.tor_exe.display()
+    );
+
     // The Mihomo TUN engine and the dynamic WFP kill switch need administrator rights. On this
     // machine elevation is silent; elsewhere the user gets the normal UAC prompt.
     if !admin::is_admin() && admin::relaunch_elevated() {
+        applog::alog!("not elevated - relaunched with administrator rights");
         return;
     }
 
     let instance_lock = match TcpListener::bind(("127.0.0.1", config::instance_lock_port())) {
         Ok(listener) => listener,
         Err(_) => {
+            applog::alog!(
+                "another instance is running (lock port {}) - exiting",
+                config::instance_lock_port()
+            );
             show_message(
                 "Tor Control",
                 "Tor Control is already running.\n\nOnly one instance can run at a time so that two \
@@ -225,8 +254,6 @@ fn main() {
             return;
         }
     };
-
-    let cfg = AppConfig::load();
     let counters = Arc::new(TrafficCounters::default());
     // Traffic totals persist across restarts; only the reset button clears them.
     let saved = stats::load_traffic(&cfg.traffic_file());
@@ -273,12 +300,14 @@ fn main() {
 
     drop(instance_lock);
     if let Err(err) = result {
+        applog::alog!("eframe error: {err}");
         show_message(
             "Tor Control",
             &format!("Tor Control could not start its window.\n\n{err}"),
             true,
         );
     }
+    applog::alog!("app closed");
 }
 
 fn show_message(title: &str, text: &str, error: bool) {
@@ -332,6 +361,20 @@ struct TorControlApp {
     domain_input: String,
     block_input: String,
 
+    /// Logs tab: which source is shown (0 = Tor · Psiphon, 1 = App) and its scroll state.
+    log_source: usize,
+    log_scroll: f32,
+    log_pin_bottom: bool,
+    log_rows: Vec<String>,
+    log_text: String,
+    log_copied_at: Option<Instant>,
+    log_refresh: Instant,
+    tor_log: PathBuf,
+    psiphon_log: PathBuf,
+    app_log: PathBuf,
+    last_phase_text: String,
+    last_notice: Option<String>,
+
     hidden_to_tray: bool,
     region_open: bool,
     region_scroll: f32,
@@ -366,6 +409,9 @@ impl TorControlApp {
         let view = ViewState::initial(cfg.socks_port);
         let color = phase_color(&view.phase);
         let (saved_down, saved_up) = counters.snapshot();
+        let tor_log = cfg.tor_log_file();
+        let psiphon_log = cfg.psiphon_log_file();
+        let app_log = cfg.app_log_file();
         Self {
             cmd_tx,
             view_rx,
@@ -379,6 +425,18 @@ impl TorControlApp {
             tor_app_input: String::new(),
             domain_input: String::new(),
             block_input: String::new(),
+            log_source: 0,
+            log_scroll: 0.0,
+            log_pin_bottom: true,
+            log_rows: Vec::new(),
+            log_text: String::new(),
+            log_copied_at: None,
+            log_refresh: Instant::now(),
+            tor_log,
+            psiphon_log,
+            app_log,
+            last_phase_text: String::new(),
+            last_notice: None,
             hidden_to_tray: false,
             region_open: false,
             region_scroll: 0.0,
@@ -417,7 +475,42 @@ impl TorControlApp {
                 self.last_phase = key;
             }
             self.view = view;
+
+            // Mirror the important state transitions into the application log.
+            let phase_text = format!("{:?}", self.view.phase);
+            if phase_text != self.last_phase_text {
+                applog::alog!("tor phase: {phase_text}");
+                self.last_phase_text = phase_text;
+            }
+            match &self.view.notice {
+                Some(notice) => {
+                    if self.last_notice.as_deref() != Some(notice.text.as_str()) {
+                        applog::alog!(
+                            "notice{}: {}",
+                            if notice.error { " (error)" } else { "" },
+                            notice.text
+                        );
+                        self.last_notice = Some(notice.text.clone());
+                    }
+                }
+                None => self.last_notice = None,
+            }
         }
+    }
+
+    /// Rebuilds the Logs tab rows from the selected source (Tor · Psiphon or App).
+    fn reload_logs(&mut self) {
+        self.log_refresh = Instant::now();
+        let text = match self.log_source {
+            0 => format!(
+                "===== tor.log =====\n{}\n\n===== psiphon.log =====\n{}",
+                tail_text(&self.tor_log, 240),
+                tail_text(&self.psiphon_log, 120),
+            ),
+            _ => format!("===== app.log =====\n{}", tail_text(&self.app_log, 300)),
+        };
+        self.log_rows = wrap_log_rows(&text.replace('\t', "    "), LOG_ROW_CHARS, LOG_MAX_ROWS);
+        self.log_text = text;
     }
 
     fn initiate_shutdown(&mut self) {
@@ -509,11 +602,12 @@ impl TorControlApp {
         let card = stage.shrink(14.0);
         let cx = stage.center().x;
         let circle_center = Pos2::new(cx, card.top() + 140.0);
-        let proxy_panel = Rect::from_min_max(
+        // Psiphon sits above the tunnel engine row (order: Tor → Psiphon → tunnel).
+        let psiphon_panel = Rect::from_min_max(
             Pos2::new(card.left() + 18.0, card.top() + 402.0),
             Pos2::new(card.right() - 18.0, card.top() + 456.0),
         );
-        let psiphon_panel = Rect::from_min_max(
+        let proxy_panel = Rect::from_min_max(
             Pos2::new(card.left() + 18.0, card.top() + 462.0),
             Pos2::new(card.right() - 18.0, card.top() + 510.0),
         );
@@ -1284,13 +1378,13 @@ impl TorControlApp {
         );
         let mut close = close_resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
 
-        // ---- Tabs: Apps | Domains | General -------------------------------------------------
-        let mut tab = self.settings_tab.min(2);
-        let tab_w = (width - 16.0) / 3.0;
+        // ---- Tabs: Apps | Domains | General | Logs -------------------------------------------
+        let mut tab = self.settings_tab.min(3);
+        let tab_w = (width - 24.0) / 4.0;
         let tab_rects = if fa {
-            ["برنامه‌ها", "دامنه‌ها", "عمومی"]
+            ["برنامه‌ها", "دامنه‌ها", "عمومی", "گزارش‌ها"]
         } else {
-            ["Apps", "Domains", "General"]
+            ["Apps", "Domains", "General", "Logs"]
         };
         for (i, label) in tab_rects.iter().enumerate() {
             let rect = Rect::from_min_size(
@@ -1329,7 +1423,7 @@ impl TorControlApp {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 *label,
-                semibold(12.0),
+                semibold(if fa { 11.0 } else { 12.0 }),
                 rgba(text_col, 1.0),
             );
             if resp.hovered() {
@@ -1604,6 +1698,238 @@ impl TorControlApp {
                 self.block_input = block_input;
 
                 paint_settings_footer(&painter, left, top, view, None);
+            }
+            3 => {
+                // ---- Logs: Tor · Psiphon | App -------------------------------------------------
+                let copy_w = 58.0;
+                let sub_w = (width - copy_w - 16.0) / 2.0;
+                let sub_labels = if fa {
+                    ["تور · سایفون", "برنامه"]
+                } else {
+                    ["Tor · Psiphon", "App"]
+                };
+                for (i, label) in sub_labels.iter().enumerate() {
+                    let rect = Rect::from_min_size(
+                        Pos2::new(left + i as f32 * (sub_w + 8.0), top + 96.0),
+                        Vec2::new(sub_w, 26.0),
+                    );
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::unique(format!("tc-log-src-{i}")),
+                        Sense::click(),
+                    );
+                    let selected = self.log_source == i;
+                    let hover = resp.hovered() && !selected;
+                    if resp.clicked() && !selected {
+                        self.log_source = i;
+                        self.log_pin_bottom = true;
+                        self.log_rows.clear();
+                    }
+                    let fill = if selected {
+                        [30.0 / 255.0, 74.0 / 255.0, 64.0 / 255.0]
+                    } else {
+                        mix(PANEL_F, PANEL_HOVER_F, if hover { 1.0 } else { 0.0 })
+                    };
+                    let border = if selected {
+                        [0.24, 0.72, 0.58]
+                    } else {
+                        mix(PANEL_BORDER_F, PANEL_BORDER_HOVER_F, if hover { 1.0 } else { 0.0 })
+                    };
+                    painter.rect_filled(rect, CornerRadius::same(9), rgba(fill, 1.0));
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(9),
+                        Stroke::new(1.0, rgba(border, 1.0)),
+                        StrokeKind::Inside,
+                    );
+                    paint_text(&painter,
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        *label,
+                        semibold(11.5),
+                        rgba(
+                            if selected {
+                                [0.72, 0.95, 0.87]
+                            } else {
+                                mix(TEXT_DETAIL, TEXT_MAIN, if hover { 1.0 } else { 0.35 })
+                            },
+                            1.0,
+                        ),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
+
+                // Copy the whole visible log text to the clipboard.
+                let copy_rect = Rect::from_min_size(
+                    Pos2::new(right - copy_w, top + 96.0),
+                    Vec2::new(copy_w, 26.0),
+                );
+                let copy_resp = ui.interact(
+                    copy_rect,
+                    egui::Id::unique("tc-log-copy"),
+                    Sense::click(),
+                );
+                if copy_resp.clicked() {
+                    ui.ctx().copy_text(self.log_text.clone());
+                    self.log_copied_at = Some(Instant::now());
+                }
+                let copied = self
+                    .log_copied_at
+                    .map_or(false, |t| t.elapsed() < Duration::from_secs(2));
+                let copy_hover = copy_resp.hovered();
+                painter.rect_filled(
+                    copy_rect,
+                    CornerRadius::same(9),
+                    rgba(
+                        if copied {
+                            [30.0 / 255.0, 74.0 / 255.0, 64.0 / 255.0]
+                        } else {
+                            mix(PANEL_F, PANEL_HOVER_F, if copy_hover { 1.0 } else { 0.0 })
+                        },
+                        1.0,
+                    ),
+                );
+                painter.rect_stroke(
+                    copy_rect,
+                    CornerRadius::same(9),
+                    Stroke::new(
+                        1.0,
+                        rgba(
+                            if copied {
+                                [0.24, 0.72, 0.58]
+                            } else {
+                                mix(PANEL_BORDER_F, PANEL_BORDER_HOVER_F, if copy_hover { 1.0 } else { 0.0 })
+                            },
+                            1.0,
+                        ),
+                    ),
+                    StrokeKind::Inside,
+                );
+                paint_text(&painter,
+                    copy_rect.center(),
+                    Align2::CENTER_CENTER,
+                    if copied {
+                        if fa { "کپی شد" } else { "Copied" }
+                    } else if fa {
+                        "کپی"
+                    } else {
+                        "Copy"
+                    },
+                    semibold(11.0),
+                    rgba(
+                        if copied {
+                            [0.72, 0.95, 0.87]
+                        } else {
+                            mix(TEXT_DETAIL, TEXT_MAIN, if copy_hover { 1.0 } else { 0.35 })
+                        },
+                        1.0,
+                    ),
+                );
+                if copy_hover {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                // Re-read the files at most once per second (or right after a source switch).
+                if self.log_rows.is_empty() || self.log_refresh.elapsed() >= Duration::from_secs(1) {
+                    self.reload_logs();
+                }
+
+                let box_rect = Rect::from_min_max(
+                    Pos2::new(left, top + 130.0),
+                    Pos2::new(right, top + 540.0),
+                );
+                painter.rect_filled(
+                    box_rect,
+                    CornerRadius::same(10),
+                    rgba([15.0 / 255.0, 19.0 / 255.0, 25.0 / 255.0], 1.0),
+                );
+                painter.rect_stroke(
+                    box_rect,
+                    CornerRadius::same(10),
+                    Stroke::new(1.0, rgba(CARD_BORDER_F, 1.0)),
+                    StrokeKind::Inside,
+                );
+
+                let inner = box_rect.shrink2(Vec2::new(8.0, 6.0));
+                let row_h = 14.0;
+                let visible = ((inner.height() / row_h).floor() as usize).max(1);
+                let max_scroll = self.log_rows.len().saturating_sub(visible) as f32 * row_h;
+                let hovering = ui.ctx()
+                    .pointer_hover_pos()
+                    .map(|p| box_rect.contains(p))
+                    .unwrap_or(false);
+                if hovering {
+                    let wheel = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                    if wheel.abs() > 0.0 {
+                        self.log_scroll = (self.log_scroll - wheel).clamp(0.0, max_scroll);
+                        self.log_pin_bottom = self.log_scroll >= max_scroll - 1.0;
+                    }
+                }
+                self.log_scroll = if self.log_pin_bottom {
+                    // Stay glued to the newest lines until the user scrolls up.
+                    max_scroll
+                } else {
+                    self.log_scroll.clamp(0.0, max_scroll)
+                };
+
+                let first = (self.log_scroll / row_h).floor() as usize;
+                let offset = self.log_scroll - first as f32 * row_h;
+                let clipped = painter.with_clip_rect(inner);
+                let mono = FontId::monospace(10.0);
+                for (n, row) in self.log_rows.iter().skip(first).take(visible + 1).enumerate() {
+                    let y = inner.top() + n as f32 * row_h - offset + row_h * 0.5;
+                    let color = if row.starts_with("=====") {
+                        rgba(TEXT_LABEL, 1.0)
+                    } else if row.contains("[warn]") {
+                        rgba([0.85, 0.70, 0.40], 1.0)
+                    } else if row.contains("[err]") || row.contains("error") {
+                        rgba(NOTICE_ERROR, 1.0)
+                    } else {
+                        rgba(TEXT_DETAIL, 1.0)
+                    };
+                    paint_text(
+                        &clipped,
+                        Pos2::new(inner.left(), y),
+                        Align2::LEFT_CENTER,
+                        row,
+                        mono.clone(),
+                        color,
+                    );
+                }
+                if max_scroll > 0.0 {
+                    let track = Rect::from_min_size(
+                        Pos2::new(box_rect.right() - 6.5, inner.top()),
+                        Vec2::new(2.5, inner.height()),
+                    );
+                    painter.rect_filled(track, CornerRadius::same(2), rgba(WHITE, 0.06));
+                    let content_h = self.log_rows.len() as f32 * row_h;
+                    let thumb_h = (track.height() * (inner.height() / content_h)).max(18.0);
+                    let thumb_y = track.top()
+                        + (self.log_scroll / max_scroll) * ((track.height() - thumb_h).max(0.0));
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(track.left(), thumb_y),
+                            Vec2::new(track.width(), thumb_h),
+                        ),
+                        CornerRadius::same(2),
+                        rgba(WHITE, 0.24),
+                    );
+                }
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+
+                paint_settings_footer(
+                    &painter,
+                    left,
+                    top,
+                    view,
+                    Some(if fa {
+                        "به‌روزرسانی خودکار هر ثانیه · اسکرول با چرخ ماوس"
+                    } else {
+                        "Auto-refresh every second · scroll with the mouse wheel"
+                    }),
+                );
             }
             _ => {
                 // ---- Default policy ---------------------------------------------------------
@@ -2494,6 +2820,73 @@ fn paint_panel(
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// Logs tab helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Monospace 10px fits ~48 characters across the log box; longer lines wrap.
+const LOG_ROW_CHARS: usize = 48;
+/// Upper bound on rows kept in memory for the log viewer.
+const LOG_MAX_ROWS: usize = 2400;
+
+/// Last `max_lines` lines of a log file (reads at most the final 256 KiB).
+fn tail_text(path: &Path, max_lines: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return format!("(no file yet: {})", path.display());
+    };
+    const CAP: u64 = 256 * 1024;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(CAP);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return format!("(cannot read {})", path.display());
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return format!("(cannot read {})", path.display());
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        // The first line is probably cut in half - drop it.
+        if let Some(pos) = text.find('\n') {
+            text.drain(..=pos);
+        }
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(max_lines);
+    lines[skip..].join("\n")
+}
+
+/// Splits log text into fixed-width rows so the viewer can scroll line by line and long
+/// log lines wrap instead of being clipped horizontally.
+fn wrap_log_rows(text: &str, max_chars: usize, max_rows: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        if rows.len() >= max_rows {
+            break;
+        }
+        if line.is_empty() {
+            rows.push(String::new());
+            continue;
+        }
+        let mut rest = line;
+        while !rest.is_empty() && rows.len() < max_rows {
+            let mut end = rest.len();
+            let mut count = 0;
+            for (idx, _) in rest.char_indices() {
+                if count == max_chars {
+                    end = idx;
+                    break;
+                }
+                count += 1;
+            }
+            rows.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+    }
+    rows
+}
+
 fn wrapped_galley(
     ui: &egui::Ui,
     text: &str,
@@ -2765,6 +3158,24 @@ fn paint_circle(
                 Stroke::new(3.0, rgba(mix(color, WHITE, 0.08), 0.95)),
             );
             paint_bang_glyph(painter, center, rgba(mix(color, WHITE, 0.82), 1.0));
+        }
+    }
+
+    // Public egress IP with its country code, inside the circle (tunnel only).
+    if view.tunnel_on {
+        let label = match (&view.egress_ip, &view.egress_cc) {
+            (Some(ip), Some(cc)) => format!("{ip} · {}", cc.to_uppercase()),
+            (Some(ip), None) => ip.clone(),
+            _ => String::new(),
+        };
+        if !label.is_empty() {
+            paint_text(&painter,
+                center + Vec2::new(0.0, 36.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(9.5),
+                rgba(mix(color, WHITE, 0.55), 0.90),
+            );
         }
     }
 }

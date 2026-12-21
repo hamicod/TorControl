@@ -7,14 +7,16 @@
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::Ordering as AtomicOrdering;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::applog::alog;
 use crate::config::{AppConfig, PSIPHON_PREFERRED_PORT};
+use crate::egress;
 use crate::engine::{self, Egress, Engine, EngineParams, Health, DEFAULT_TUN_NAME};
 use crate::killswitch::KillSwitch;
 use crate::psiphon;
@@ -72,6 +74,29 @@ pub enum Command {
     Shutdown(Sender<()>),
 }
 
+/// Short human-readable label used for the application log.
+fn command_label(cmd: &Command) -> String {
+    match cmd {
+        Command::StartTor => "start tor".to_string(),
+        Command::StopTor => "stop tor".to_string(),
+        Command::SetTunnel(on) => format!("set tunnel {on}"),
+        Command::SetPsiphon(on) => format!("set psiphon {on}"),
+        Command::SetPsiphonRegion(code) => format!("set psiphon region {code}"),
+        Command::ResetTraffic => "reset traffic".to_string(),
+        Command::AddExcludedApp(name) => format!("add excluded app {name}"),
+        Command::RemoveExcludedApp(name) => format!("remove excluded app {name}"),
+        Command::AddTorApp(name) => format!("add tor app {name}"),
+        Command::RemoveTorApp(name) => format!("remove tor app {name}"),
+        Command::AddDirectDomain(d) => format!("add direct domain {d}"),
+        Command::RemoveDirectDomain(d) => format!("remove direct domain {d}"),
+        Command::AddBlockDomain(d) => format!("add block domain {d}"),
+        Command::RemoveBlockDomain(d) => format!("remove block domain {d}"),
+        Command::SetDefaultTunnel(t) => format!("set default tunnel {t}"),
+        Command::SetLanguage(code) => format!("set language {code}"),
+        Command::Shutdown(_) => "shutdown".to_string(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TorPhase {
     Stopped,
@@ -118,6 +143,10 @@ pub struct ViewState {
     pub default_tunnel: bool,
     /// UI language code: `"en"` or `"fa"`.
     pub language: String,
+    /// Public egress IP as seen through the active egress (best effort, tunnel only).
+    pub egress_ip: Option<String>,
+    /// Two-letter country code for `egress_ip` (Tor GeoIP, or the Psiphon region).
+    pub egress_cc: Option<String>,
     pub busy: bool,
     pub notice: Option<Notice>,
     pub socks_port: u16,
@@ -147,6 +176,8 @@ impl ViewState {
             block_domains: Vec::new(),
             default_tunnel: true,
             language: "en".to_string(),
+            egress_ip: None,
+            egress_cc: None,
             busy: false,
             notice: None,
             socks_port,
@@ -246,6 +277,11 @@ struct Controller {
     psiphon: Option<PsiphonRuntime>,
     psiphon_restart_failures: u32,
     psiphon_switch_deadline: Option<Instant>,
+    /// Last probed public egress IP and its country code (for the status circle).
+    egress_ip: Option<String>,
+    egress_cc: Option<String>,
+    last_egress_probe: Option<Instant>,
+    egress_probe_rx: Option<Receiver<(Option<String>, Option<String>)>>,
 
     settings: Settings,
     counters: Arc<TrafficCounters>,
@@ -282,6 +318,7 @@ struct Controller {
     last_saved_traffic: (u64, u64),
     last_traffic_save: Instant,
     last_region_scan: Instant,
+    last_consumer_report: Instant,
 }
 
 impl Controller {
@@ -321,6 +358,10 @@ impl Controller {
             psiphon: None,
             psiphon_restart_failures: 0,
             psiphon_switch_deadline: None,
+            egress_ip: None,
+            egress_cc: None,
+            last_egress_probe: None,
+            egress_probe_rx: None,
             settings,
             counters,
             tray,
@@ -350,6 +391,7 @@ impl Controller {
             last_saved_traffic: initial_traffic,
             last_traffic_save: Instant::now(),
             last_region_scan: Instant::now() - Duration::from_secs(10),
+            last_consumer_report: Instant::now(),
         }
     }
 
@@ -601,6 +643,7 @@ impl Controller {
     // -----------------------------------------------------------------------------------------
 
     fn handle_command(&mut self, command: Command) {
+        alog!("cmd: {}", command_label(&command));
         match command {
             Command::StartTor => self.start_tor(),
             Command::StopTor => self.stop_tor(),
@@ -1394,6 +1437,70 @@ impl Controller {
         }
     }
 
+    /// Forgets the displayed egress IP; the next probe fills it in again.
+    fn clear_egress_label(&mut self) {
+        self.egress_ip = None;
+        self.egress_cc = None;
+        self.last_egress_probe = None;
+    }
+
+    /// Probes the public egress IP (through the active SOCKS egress) every ~20 s and asks
+    /// Tor's GeoIP database for its country. Runs in a helper thread so the 250 ms control
+    /// loop never blocks on network timeouts.
+    fn poll_egress_probe(&mut self) {
+        if let Some(rx) = self.egress_probe_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((ip, cc)) => {
+                    let cc = cc.or_else(|| {
+                        if self.active_egress == Some(Egress::Psiphon) {
+                            let region = self.settings.psiphon_region.to_uppercase();
+                            (region.len() == 2).then_some(region)
+                        } else {
+                            None
+                        }
+                    });
+                    self.egress_ip = ip;
+                    self.egress_cc = cc;
+                    self.egress_probe_rx = None;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.egress_probe_rx = None,
+            }
+        }
+        if !self.tunnel_on || !self.engine_running {
+            return;
+        }
+        if self
+            .last_egress_probe
+            .map_or(false, |t| t.elapsed() < Duration::from_secs(20))
+        {
+            return;
+        }
+        let socks = match self.active_egress {
+            Some(Egress::Psiphon) => self.current_psiphon_port(),
+            Some(Egress::Tor) => self.cfg.socks_port,
+            None => return,
+        };
+        let control = self
+            .persisted
+            .owned_tor
+            .as_ref()
+            .map(|o| (o.control_port, o.cookie_path.clone()));
+        self.last_egress_probe = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        self.egress_probe_rx = Some(rx);
+        thread::spawn(move || {
+            let ip = egress::probe_ip(socks, Duration::from_secs(8));
+            let cc = match (&ip, control) {
+                (Some(ip), Some((port, cookie))) => {
+                    tor::query_country(port, &cookie, ip, Duration::from_secs(2))
+                }
+                _ => None,
+            };
+            let _ = tx.send((ip, cc));
+        });
+    }
+
     /// Stops the engine gracefully and drops the kill switch, restoring direct networking. Called
     /// only on explicit user action (toggle off / stop Tor) or app exit, never on transient Tor
     /// errors.
@@ -1418,6 +1525,7 @@ impl Controller {
         self.engine_restart_attempts = 0;
         self.engine_restart_at = None;
         self.engine_rule_preexisting = false;
+        self.clear_egress_label();
         // Close the dynamic WFP session only after the engine/TUN is gone.
         self.kill_switch = None;
         self.stop_psiphon();
@@ -1487,6 +1595,7 @@ impl Controller {
             engine.set_egress(desired)?;
         }
         self.active_egress = Some(desired);
+        self.clear_egress_label();
         self.engine_running = true;
         self.persisted.owned_engine = self.engine.as_ref().map(|e| e.state_record());
         let _ = self.persisted.save(&self.cfg.state_file());
@@ -1514,6 +1623,47 @@ impl Controller {
         );
     }
 
+    /// Spawns a fresh Mihomo engine while the kill switch stays armed, selecting `desired`
+    /// egress. Returns the engine warning, if any.
+    fn respawn_engine(&mut self, desired: Egress) -> Result<Option<String>, String> {
+        if self.kill_switch.as_ref().map_or(true, |k| !k.is_armed()) {
+            return Err("the fail-closed kill switch is not armed".to_string());
+        }
+        let params = self.engine_params();
+        let psiphon_port = params.psiphon_port;
+        let mut eng = Engine::spawn(
+            &self.cfg,
+            params,
+            DEFAULT_TUN_NAME,
+            self.engine_rule_preexisting,
+            self.kill_switch.as_mut(),
+        )?;
+        if let Some(ks) = self.kill_switch.as_mut() {
+            if let Err(e) = ks.set_tun_alias(eng.tun_name()) {
+                eng.stop();
+                return Err(format!("could not arm the TUN interface permit: {e}"));
+            }
+        }
+        if let Err(e) = eng.set_egress(desired) {
+            eng.stop();
+            return Err(format!("could not select egress: {e}"));
+        }
+        let warning = eng.take_warning();
+        self.engine_psiphon_port = psiphon_port;
+        self.persisted.owned_engine = Some(eng.state_record());
+        self.engine = Some(eng);
+        self.engine_running = true;
+        self.active_egress = Some(desired);
+        self.engine_restart_attempts = 0;
+        self.engine_restart_at = None;
+        self.engine_error = None;
+        self.last_engine_health = Instant::now();
+        self.last_traffic_poll = Instant::now();
+        self.clear_egress_label();
+        let _ = self.persisted.save(&self.cfg.state_file());
+        Ok(warning)
+    }
+
     fn restart_engine_after_crash(&mut self) {
         if self.kill_switch.as_ref().map_or(true, |k| !k.is_armed()) {
             self.set_notice(
@@ -1524,49 +1674,12 @@ impl Controller {
             self.engine_restart_at = None;
             return;
         }
-        let params = self.engine_params();
-        let psiphon_port = params.psiphon_port;
-        let spawn_result = Engine::spawn(
-            &self.cfg,
-            params,
-            DEFAULT_TUN_NAME,
-            self.engine_rule_preexisting,
-            self.kill_switch.as_mut(),
-        );
-        match spawn_result {
-            Ok(mut eng) => {
-                if let Some(ks) = self.kill_switch.as_mut() {
-                    if let Err(e) = ks.set_tun_alias(eng.tun_name()) {
-                        eng.stop();
-                        self.schedule_engine_retry(format!(
-                            "could not arm the TUN interface permit: {e}"
-                        ));
-                        return;
-                    }
-                }
-                // Always bring the new engine up on the already-working Tor egress. The
-                // pre-crash TUN disappeared with the old engine, which also breaks any
-                // Psiphon tunnel whose Tor upstream connections ran through it, so Psiphon
-                // is never trusted or selected blindly after an engine restart.
-                let desired = Egress::Tor;
-                if let Err(e) = eng.set_egress(desired) {
-                    eng.stop();
-                    self.schedule_engine_retry(format!("could not select egress: {e}"));
-                    return;
-                }
-                let warning = eng.take_warning();
-                self.engine_psiphon_port = psiphon_port;
-                let record = eng.state_record();
-                self.persisted.owned_engine = Some(record);
-                self.engine = Some(eng);
-                self.engine_running = true;
-                self.active_egress = Some(desired);
-                self.engine_restart_attempts = 0;
-                self.engine_restart_at = None;
-                self.engine_error = None;
-                self.last_engine_health = Instant::now();
-                self.last_traffic_poll = Instant::now();
-                let _ = self.persisted.save(&self.cfg.state_file());
+        // Always bring the new engine up on the already-working Tor egress. The
+        // pre-crash TUN disappeared with the old engine, which also breaks any
+        // Psiphon tunnel whose Tor upstream connections ran through it, so Psiphon
+        // is never trusted or selected blindly after an engine restart.
+        match self.respawn_engine(Egress::Tor) {
+            Ok(warning) => {
                 let msg = "Mihomo engine restarted; tunnel active again (Tor egress, kill switch armed).".to_string();
                 match warning {
                     Some(w) => self.set_notice(format!("{msg} {w}"), true),
@@ -1638,6 +1751,7 @@ impl Controller {
                 self.set_notice(format!("Could not select egress {}: {e}", desired.proxy_name()), true);
             } else {
                 self.active_egress = Some(desired);
+                self.clear_egress_label();
             }
         }
     }
@@ -1848,39 +1962,64 @@ impl Controller {
         }
         self.settings.psiphon_region = code;
         self.save_settings();
-        // Switch to the already-ready Tor egress first; the new Psiphon tunnel is selected only
-        // after it proves ready in progress_psiphon_switch.
-        if let Some(eng) = self.engine.as_mut() {
-            if let Err(e) = eng.set_egress(Egress::Tor) {
-                self.set_notice(
-                    format!("Could not switch egress to Tor before restarting Psiphon: {e}"),
-                    true,
-                );
-                return;
+        // Deliberate fail-closed restart of the stack: the engine and Psiphon are
+        // stopped once, then the tunnel comes back on the untouched Tor egress and
+        // Psiphon starts under it; egress switches only after readiness. The kill
+        // switch is never disarmed, so apps can never fall back to direct.
+        if let Some(mut eng) = self.engine.take() {
+            if let Some((down, up)) = eng.poll_traffic_delta() {
+                if down > 0 {
+                    self.counters.down.fetch_add(down, AtomicOrdering::Relaxed);
+                }
+                if up > 0 {
+                    self.counters.up.fetch_add(up, AtomicOrdering::Relaxed);
+                }
             }
-            self.active_egress = Some(Egress::Tor);
-        } else {
-            self.active_egress = None;
+            eng.stop();
         }
-        let label = self.region_label();
-        let deadline = Instant::now() + PSIPHON_ENABLE_TIMEOUT;
-        match self.spawn_psiphon(deadline) {
-            Ok(_) => {
-                self.psiphon_switch_deadline = Some(deadline);
-                self.set_notice(
-                    format!(
-                        "Restarting Psiphon with egress {} over Tor… traffic stays on the Tor egress until it is ready.",
-                        label
-                    ),
-                    false,
-                );
-                self.publish(true);
+        self.persisted.owned_engine = None;
+        self.engine_running = false;
+        self.active_egress = None;
+        self.clear_egress_label();
+        self.stop_psiphon();
+        let _ = self.persisted.save(&self.cfg.state_file());
+        // TUN first on the Tor egress: a Psiphon tunnel started before the TUN
+        // exists collapses when the TUN routes appear (see enable_tunnel).
+        match self.respawn_engine(Egress::Tor) {
+            Ok(warning) => {
+                let deadline = Instant::now() + PSIPHON_ENABLE_TIMEOUT;
+                match self.spawn_psiphon(deadline) {
+                    Ok(_) => {
+                        self.psiphon_switch_deadline = Some(deadline);
+                        let mut msg = format!(
+                            "Country changed to {}: tunnel restarted on Tor and Psiphon is starting… egress switches when it is ready. The kill switch stayed armed, so apps cannot connect directly.",
+                            self.region_label()
+                        );
+                        if let Some(w) = warning {
+                            msg.push(' ');
+                            msg.push_str(&w);
+                        }
+                        self.set_notice(msg, false);
+                    }
+                    Err(e) => {
+                        self.settings.psiphon_enabled = false;
+                        self.save_settings();
+                        self.set_notice(
+                            format!(
+                                "Country changed, but Psiphon could not start: {e}. The tunnel is back on the Tor egress."
+                            ),
+                            true,
+                        );
+                    }
+                }
             }
             Err(e) => {
-                self.set_notice(format!("Could not restart Psiphon: {e}"), true);
-                self.publish(true);
+                self.settings.psiphon_enabled = false;
+                self.save_settings();
+                self.schedule_engine_retry(e);
             }
         }
+        self.publish(true);
     }
 
     fn supervise_psiphon(&mut self, raw_phase: &TorPhase) {
@@ -2136,6 +2275,29 @@ impl Controller {
                 self.last_traffic_poll = Instant::now();
                 self.poll_engine_traffic();
             }
+            // Periodic per-process traffic report (helps spot what eats bandwidth).
+            if self.engine.is_some()
+                && Instant::now().duration_since(self.last_consumer_report)
+                    >= Duration::from_secs(60)
+            {
+                self.last_consumer_report = Instant::now();
+                if let Some(list) = self.engine.as_mut().and_then(|e| e.top_consumers(6)) {
+                    if !list.is_empty() {
+                        let text = list
+                            .iter()
+                            .map(|(name, down, up)| {
+                                format!(
+                                    "{name} ↓{} ↑{}",
+                                    stats::format_bytes(*down),
+                                    stats::format_bytes(*up)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        alog!("traffic top (open connections): {text}");
+                    }
+                }
+            }
         } else {
             self.engine_running = false;
         }
@@ -2163,6 +2325,9 @@ impl Controller {
                 true,
             );
         }
+
+        // 8. Refresh the egress IP label shown inside the status circle.
+        self.poll_egress_probe();
     }
 
     fn probe_owned(&mut self, owned: &OwnedTor) -> TorPhase {
@@ -2533,6 +2698,8 @@ impl Controller {
             block_domains: self.settings.block_domains.clone(),
             default_tunnel: self.settings.default_tunnel,
             language: self.settings.language.clone(),
+            egress_ip: self.egress_ip.clone(),
+            egress_cc: self.egress_cc.clone(),
             busy: self.busy,
             notice: self.notice.clone(),
             socks_port: self.cfg.socks_port,

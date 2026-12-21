@@ -359,6 +359,24 @@ fn parse_bootstrap(payload: &str) -> BootstrapInfo {
     }
 }
 
+/// Asks Tor's GeoIP database for the two-letter country code of `ip` (lowercase, e.g. "us").
+/// Returns `None` when the control port is unreachable or the address is not in the database.
+pub fn query_country(
+    control_port: u16,
+    cookie_path: &Path,
+    ip: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let mut client = ControlClient::connect(control_port, cookie_path, timeout).ok()?;
+    let lines = client.command(&format!("GETINFO ip-to-country/{ip}")).ok()?;
+    let prefix = format!("ip-to-country/{ip}=");
+    lines
+        .iter()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(|cc| cc.trim().to_lowercase())
+        .filter(|cc| cc.len() == 2 && cc != "??")
+}
+
 /// Sends `SIGNAL SHUTDOWN` so Tor exits on its own. Returns an error if Tor cannot be reached.
 pub fn request_shutdown(
     control_port: u16,

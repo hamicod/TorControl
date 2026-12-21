@@ -30,6 +30,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_System_Rpc",
+    "Win32_System_SystemInformation",
     "Win32_Security",
     "Win32_UI_Shell",
 ] }
