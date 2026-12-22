@@ -187,6 +187,11 @@ impl AppConfig {
     pub fn app_log_file(&self) -> PathBuf {
         self.state_dir.join("app.log")
     }
+
+    /// Cumulative per-process traffic usage shown in the Usage tab.
+    pub fn usage_file(&self) -> PathBuf {
+        self.state_dir.join("usage.json")
+    }
 }
 
 /// Writes the managed portable torrc used with the bundled Tor. All writable paths (DataDirectory,

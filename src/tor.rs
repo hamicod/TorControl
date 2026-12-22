@@ -583,6 +583,82 @@ pub fn pids_listening_on(port: u16) -> Vec<u32> {
     out
 }
 
+/// Counts distinct remote IPv4 hosts with an ESTABLISHED TCP connection to `port` on this
+/// machine, ignoring loopback, unspecified and this machine's own LAN address. Used to show how
+/// many devices are currently using LAN sharing.
+pub fn count_share_clients(port: u16, local_ip: Option<&str>) -> usize {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL};
+    if port == 0 {
+        return 0;
+    }
+    const AF_INET: u32 = 2;
+    let mut size: u32 = 0;
+    unsafe {
+        let _ = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+    }
+    if size < 4 {
+        return 0;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let code = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if code != 0 {
+        return 0;
+    }
+    count_share_clients_in_table(&buf, port, local_ip.and_then(|ip| ip.parse().ok()))
+}
+
+fn count_share_clients_in_table(buf: &[u8], port: u16, local_ip: Option<std::net::Ipv4Addr>) -> usize {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
+    };
+    if buf.len() < 4 {
+        return 0;
+    }
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let base = buf.as_ptr() as usize + 4;
+    let end = buf.as_ptr() as usize + buf.len();
+    let mut remotes = std::collections::HashSet::new();
+    for i in 0..count {
+        let row_start = base + i * row_size;
+        if row_start + row_size > end {
+            break;
+        }
+        let row = unsafe { std::ptr::read_unaligned(row_start as *const MIB_TCPROW_OWNER_PID) };
+        let local_port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+        if local_port != port || row.dwState != MIB_TCP_STATE_ESTAB as u32 {
+            continue;
+        }
+        // Addresses are stored in network byte order in memory; `to_ne_bytes` reads those
+        // bytes back in the same order.
+        let remote = std::net::Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+        if remote.is_loopback()
+            || remote.is_unspecified()
+            || local_ip.map_or(false, |own| own == remote)
+        {
+            continue;
+        }
+        remotes.insert(remote);
+    }
+    remotes.len()
+}
+
 /// Force-terminates a PID. Only used for an external Tor process that was verified to be the
 /// configured tor.exe and the owner of the configured SOCKS port (no control channel exists for
 /// an externally launched Tor).
@@ -596,5 +672,64 @@ pub fn terminate_verified_pid(pid: u32) -> bool {
         let ok = TerminateProcess(handle, 1) != 0;
         CloseHandle(handle);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_share_clients_in_table;
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID;
+
+    fn row(state: u32, port: u16, remote: Ipv4Addr) -> MIB_TCPROW_OWNER_PID {
+        MIB_TCPROW_OWNER_PID {
+            dwState: state,
+            dwLocalAddr: 0,
+            dwLocalPort: (port.to_be() as u32) & 0xffff,
+            dwRemoteAddr: u32::from_ne_bytes(remote.octets()),
+            dwRemotePort: 0,
+            dwOwningPid: 42,
+        }
+    }
+
+    fn table(rows: &[MIB_TCPROW_OWNER_PID]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(rows.len() as u32).to_ne_bytes());
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                rows.as_ptr() as *const u8,
+                rows.len() * std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
+            )
+        };
+        buf.extend_from_slice(bytes);
+        buf
+    }
+
+    #[test]
+    fn counts_distinct_established_remote_hosts_per_port() {
+        const ESTAB: u32 = 5;
+        const TIME_WAIT: u32 = 8;
+        let own = Ipv4Addr::new(192, 168, 1, 10);
+        let rows = [
+            row(ESTAB, 19075, Ipv4Addr::new(192, 168, 1, 50)),
+            // Same device, second browser connection: counted once.
+            row(ESTAB, 19075, Ipv4Addr::new(192, 168, 1, 50)),
+            row(ESTAB, 19075, Ipv4Addr::new(192, 168, 1, 51)),
+            // Loopback, own address and unspecified are not remote devices.
+            row(ESTAB, 19075, Ipv4Addr::LOCALHOST),
+            row(ESTAB, 19075, own),
+            row(ESTAB, 19075, Ipv4Addr::UNSPECIFIED),
+            // Other ports and non-established connections are ignored.
+            row(ESTAB, 19080, Ipv4Addr::new(192, 168, 1, 52)),
+            row(TIME_WAIT, 19075, Ipv4Addr::new(192, 168, 1, 53)),
+        ];
+        let buf = table(&rows);
+        assert_eq!(count_share_clients_in_table(&buf, 19075, Some(own)), 2);
+        assert_eq!(count_share_clients_in_table(&buf, 19080, Some(own)), 1);
+        assert_eq!(count_share_clients_in_table(&buf, 19999, Some(own)), 0);
+        // A table truncated after the first row must not panic or over-count.
+        let one_row = 4 + std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        assert_eq!(count_share_clients_in_table(&buf[..one_row], 19075, Some(own)), 1);
+        assert_eq!(count_share_clients_in_table(&buf[..3], 19075, Some(own)), 0);
     }
 }

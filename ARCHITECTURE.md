@@ -9,7 +9,9 @@ UI (egui, main.rs)  <--commands/views-->  Controller worker (controller.rs)
                                               |-- Mihomo engine (engine.rs): bundled mihomo.exe
                                               |-- Kill switch (killswitch.rs): dynamic WFP session
                                               |-- Settings/state/stats (settings.rs, state.rs, stats.rs)
+                                              |-- Usage table (usage.rs)
                                               |-- Tray (tray.rs), admin helpers (admin.rs)
+Updater (update.rs) <--status/events-->  UI header icon + update modal
 ```
 
 `controller.rs` owns all processes and network protection on one background thread. The UI only
@@ -17,11 +19,17 @@ sends commands and renders snapshots. `AppConfig` (`config.rs`) resolves bundled
 relative to the executable first and falls back to legacy machine-wide paths only if the bundled
 copy is absent or a test override is set.
 
+`update.rs` is independent of the controller: it performs GitHub API checks and Setup downloads on
+worker threads and reports `UpdateEvent`s to the UI. The installer file is only handed to the
+helper after size, `MZ` header and SHA-256 verification.
+
 ## Portable runtime resolution
 
 * `mihomo.exe`, `tor\tor.exe`, `tor\geoip`, `tor\geoip6`, `tor\pluggable_transports\` and
   `psiphon\psiphon-windows-amd64.exe` are copied next to the built exe by `build.rs` from the
-  checked-in `vendor\` tree and shipped in `dist\TorControl-portable`.
+  checked-in `vendor\` tree and shipped in `dist\TorControl-portable` and in the Setup
+  executable. The installed layout (`C:\Program Files\TorControl`) is identical, so binaries are
+  resolved relative to `tor-control.exe` in both forms.
 * When the bundled Tor is present (or no legacy torrc exists), `config.rs` writes
   `%APPDATA%\TorControl\torrc-portable.conf` on each launch:
   * `DataDirectory` / app log live under `%APPDATA%\TorControl\tor\` (created on demand);
@@ -92,6 +100,40 @@ copy is absent or a test override is set.
 ## Routing rules
 
 Order: blocked domains -> REJECT; direct domains -> DIRECT; excluded apps -> DIRECT; local/private
-CIDRs + loopback -> DIRECT; internal processes -> DIRECT; `NETWORK,UDP,REJECT` when Psiphon is off;
+CIDRs + loopback -> DIRECT; internal processes -> DIRECT; `AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`
+(QUIC, always, in both Tor-only and Psiphon modes); `NETWORK,UDP,REJECT` when Psiphon is off;
 `tor_apps` -> Egress; `MATCH,Egress` or `MATCH,DIRECT` per `default_tunnel`. Mihomo config omits
 GEOIP/GEOSITE rules so it never downloads Geo databases at runtime.
+
+The controller polls LAN share clients every 2 seconds and probes the exit IP every 40 seconds
+(home/residential egress checks). `usage.rs` summarises Mihomo connection totals for the home Usage
+table. Settings migrations seed expanded default block/direct lists exactly once via
+`seeded_domestic_defaults_v2` / `seeded_ad_defaults_v2`, so later user edits are never overwritten.
+
+## Self-update and distribution
+
+1. The UI checks GitHub's `releases/latest` 2 seconds after startup and every 6 hours (1 hour after
+   a failure), only while no update action is in progress. Network access uses WinINet
+   (`InternetOpenUrlW`) with https-only validation, timeouts and the system proxy configuration
+   (`TOR_CONTROL_UPDATE_DIRECT` forces direct access for tests).
+2. A release is offered only when it is neither draft nor prerelease, its tag is semver-newer than
+   `CARGO_PKG_VERSION`, and it has a `TorControl-Setup*.exe` asset with a `sha256:` digest.
+3. The header's left icon turns yellow with a badge dot and version pill; clicking opens the
+   update modal. Confirming downloads to `%LOCALAPPDATA%\Temp\TorControl\update\<name>.part` with a
+   25 s receive timeout. Failed transfers resume with `Range` from the bytes already on disk
+   (restarting from zero if the server ignores the range) and retry up to a stall limit.
+4. After the full size arrives, the `.part` file must start with `MZ` and match the release asset's
+   SHA-256 (pure-Rust SHA-256 implementation in `update.rs`). Only then is it renamed to
+   `<name>.exe` and the `.part` file removed on any failure.
+5. On success the UI starts a detached hidden PowerShell helper (`run-update-<pid>.ps1`), then
+   shuts the app down through the normal `initiate_shutdown()` path (engine stopped, kill switch
+   closed, Tor/Psiphon stopped, tray removed) and closes the window. The helper waits up to 45 s
+   for the PID to exit (force-stopping it if necessary), runs the verified Setup with
+   `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RELAUNCH=1`, and deletes itself.
+6. `installer\TorControl.iss` (Inno Setup 6) installs per machine to `{autopf}\TorControl`, creates
+   Start Menu and optional desktop shortcuts, registers the uninstaller, and uses the
+   `/RELAUNCH=1` entry to start the freshly installed app after a silent update. It never removes
+   per-user state in `%APPDATA%\TorControl` on uninstall.
+7. `package.ps1` builds the app, the clean portable folder/zip, the Setup executable and
+   `dist\SHA256SUMS.txt`. GitHub renders the UTF-8 release notes and computes asset digests that
+   the updater relies on.

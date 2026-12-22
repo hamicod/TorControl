@@ -13,6 +13,11 @@ pub struct SavedTraffic {
     pub down: u64,
     #[serde(default)]
     pub up: u64,
+    /// The subset that left through the Tor/Psiphon egress (counted once, like the ISP).
+    #[serde(default)]
+    pub tunnel_down: u64,
+    #[serde(default)]
+    pub tunnel_up: u64,
 }
 
 pub fn load_traffic(path: &Path) -> SavedTraffic {
@@ -22,11 +27,22 @@ pub fn load_traffic(path: &Path) -> SavedTraffic {
         .unwrap_or_default()
 }
 
-pub fn save_traffic(path: &Path, down: u64, up: u64) -> Result<(), String> {
+pub fn save_traffic(
+    path: &Path,
+    down: u64,
+    up: u64,
+    tunnel_down: u64,
+    tunnel_up: u64,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let saved = SavedTraffic { down, up };
+    let saved = SavedTraffic {
+        down,
+        up,
+        tunnel_down,
+        tunnel_up,
+    };
     let json = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json).map_err(|e| e.to_string())?;
@@ -40,6 +56,10 @@ pub struct TrafficCounters {
     pub down: AtomicU64,
     /// Bytes sent from apps into the tunnel (upload).
     pub up: AtomicU64,
+    /// The part of `down`/`up` that was relayed through the Tor/Psiphon egress: the bytes
+    /// that actually leave the machine once (and are billed by the ISP).
+    pub tunnel_down: AtomicU64,
+    pub tunnel_up: AtomicU64,
 }
 
 impl TrafficCounters {
@@ -50,9 +70,18 @@ impl TrafficCounters {
         )
     }
 
+    pub fn tunnel_snapshot(&self) -> (u64, u64) {
+        (
+            self.tunnel_down.load(Ordering::Relaxed),
+            self.tunnel_up.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn reset(&self) {
         self.down.store(0, Ordering::Relaxed);
         self.up.store(0, Ordering::Relaxed);
+        self.tunnel_down.store(0, Ordering::Relaxed);
+        self.tunnel_up.store(0, Ordering::Relaxed);
     }
 }
 

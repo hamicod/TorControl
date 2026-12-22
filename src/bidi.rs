@@ -245,6 +245,10 @@ pub fn layout_job(
     job.halign = halign;
     job.wrap.max_width = wrap_width;
     job.wrap.max_rows = max_rows.max(1);
+    // Multi-row paragraphs may break inside a long unbreakable token (URLs, host:port,
+    // Windows paths): epaint only breaks words at spaces otherwise, so one long Latin
+    // token would push the whole row past the box.
+    job.wrap.break_anywhere = max_rows > 1;
     let format = TextFormat {
         font_id,
         color,
@@ -282,6 +286,67 @@ mod tests {
 
     fn texts(runs: &[Run]) -> Vec<&str> {
         runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn long_paragraph_wraps_at_the_given_width() {
+        let ctx = egui::Context::default();
+        // Fonts exist only inside a frame.
+        let _ = ctx.run_ui(Default::default(), |ctx| {
+            let text = "این یک پاراگراف طولانی فارسی است که باید در عرض مشخصی شکسته شود و چند خط تولید کند تا جدول درست کار کند";
+            let job = layout_job(
+                text,
+                FontId::proportional(11.0),
+                egui::Color32::WHITE,
+                160.0,
+                Align::Center,
+                6,
+            );
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            assert!(
+                galley.rows.len() > 1,
+                "paragraph did not wrap: {} rows",
+                galley.rows.len()
+            );
+            for row in &galley.rows {
+                assert!(
+                    row.visuals.mesh_bounds.size().x <= 170.0,
+                    "row too wide: {}",
+                    row.visuals.mesh_bounds.size().x
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn home_tab_paragraph_wraps_at_the_given_width() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ctx| {
+            let text = "هر فرمتی که فروشنده داده را وارد کنید: host:port، host:port:user:pass یا URL کامل (socks5:// یا http://). با «زنجیره از Tor» اتصال به پروکسی از داخل تور انجام می‌شود (اول تور وصل، بعد خروجی نهایی Residential IP).";
+            let job = layout_job(
+                text,
+                FontId::proportional(11.0),
+                egui::Color32::WHITE,
+                316.0,
+                Align::Center,
+                5,
+            );
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            for row in &galley.rows {
+                assert!(
+                    row.visuals.mesh_bounds.size().x <= 326.0,
+                    "row too wide: {} ({:?})",
+                    row.visuals.mesh_bounds.size().x,
+                    row.text()
+                );
+                assert!(
+                    row.visuals.mesh_bounds.min.x >= -1.0,
+                    "row starts left of the box: {} ({:?})",
+                    row.visuals.mesh_bounds.min.x,
+                    row.text()
+                );
+            }
+        });
     }
 
     #[test]

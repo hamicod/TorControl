@@ -34,7 +34,7 @@ pub fn line(args: std::fmt::Arguments) {
     let Some(cell) = FILE.get() else { return };
     let Ok(mut guard) = cell.lock() else { return };
     let Some(file) = guard.as_mut() else { return };
-    let _ = writeln!(file, "[{}] {}", timestamp(), args);
+    let _ = writeln!(file, "[{}] {}", local_timestamp(), args);
     let _ = file.flush();
 }
 
@@ -43,9 +43,8 @@ macro_rules! alog {
 }
 pub(crate) use alog;
 
-/// `YYYY-MM-DD HH:MM:SS` in local time (matching the Tor/Psiphon logs), without a date crate.
-#[cfg(windows)]
-fn timestamp() -> String {
+/// `YYYY-MM-DD HH:MM:SS` in local time, without a date crate.
+pub(crate) fn local_timestamp() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let mut st = SYSTEMTIME::default();
@@ -58,7 +57,7 @@ fn timestamp() -> String {
 
 /// `YYYY-MM-DD HH:MM:SS` in UTC (non-Windows builds only), without a date crate.
 #[cfg(not(windows))]
-fn timestamp() -> String {
+pub(crate) fn local_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

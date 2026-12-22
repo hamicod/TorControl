@@ -284,6 +284,42 @@ pub fn localize_notice(text: &str, fa: bool) -> String {
             "Warning: could not save app state: ",
             "هشدار: ذخیره وضعیت برنامه ممکن نشد: ",
         ),
+        (
+            "Sharing is ON: devices on the network can use ",
+            "اشتراک روشن شد: دستگاه‌های شبکه می‌توانند از ",
+        ),
+        (
+            " as an HTTP proxy with username/password.",
+            " به‌عنوان پروکسی HTTP با نام کاربری و رمز استفاده کنند.",
+        ),
+        (
+            " as an HTTP proxy (no credentials).",
+            " به‌عنوان پروکسی HTTP (بدون نام کاربری و رمز) استفاده کنند.",
+        ),
+        (
+            "Sharing is ON, but the firewall rule for port ",
+            "اشتراک روشن شد، اما ساخت قانون فایروال برای پورت ",
+        ),
+        (
+            " could not be created (",
+            " ممکن نشد (",
+        ),
+        (
+            "). Run as administrator so other devices can connect.",
+            "). برای اتصال دستگاه‌های دیگر، برنامه را با دسترسی مدیر اجرا کنید یا پورت را دستی در فایروال باز کنید.",
+        ),
+        (
+            "Sharing is OFF, but the Windows Firewall rule could not be removed (",
+            "اشتراک خاموش شد، اما حذف قانون فایروال ویندوز ممکن نشد (",
+        ),
+        (
+            "The sharing firewall rule could not be updated (",
+            "به‌روزرسانی قانون فایروال اشتراک ممکن نشد (",
+        ),
+        (
+            "Sharing is OFF.",
+            "اشتراک خاموش شد.",
+        ),
     ];
     for (en, fa_text) in pairs {
         if out.contains(en) {
@@ -310,5 +346,31 @@ mod tests {
         let unchanged = "Some dynamic engine error 42";
         assert_eq!(localize_notice(unchanged, true), unchanged);
         assert_eq!(localize_notice(unchanged, false), unchanged);
+
+        // Sharing notices keep the dynamic IP/port and error body intact while localizing.
+        let share = localize_notice(
+            "Sharing is ON: devices on the network can use 192.168.1.2:19075 as an HTTP proxy (no credentials).",
+            true,
+        );
+        assert!(share.contains("اشتراک روشن شد"), "unexpected: {share}");
+        assert!(share.contains("192.168.1.2:19075"), "unexpected: {share}");
+        assert!(share.contains("پروکسی HTTP"), "unexpected: {share}");
+        assert_eq!(
+            localize_notice("Sharing is OFF.", true),
+            "اشتراک خاموش شد."
+        );
+        let failed = localize_notice(
+            "Sharing is ON, but the firewall rule for port 19075 could not be created (Access is denied.). Run as administrator so other devices can connect.",
+            true,
+        );
+        assert!(failed.contains("اشتراک روشن شد"), "unexpected: {failed}");
+        assert!(!failed.contains("Run as administrator"), "unexpected: {failed}");
+        assert!(!failed.contains("could not be created"), "unexpected: {failed}");
+        assert!(failed.contains("Access is denied."), "unexpected: {failed}");
+        // English stays untouched.
+        assert_eq!(
+            localize_notice("Sharing is OFF.", false),
+            "Sharing is OFF."
+        );
     }
 }

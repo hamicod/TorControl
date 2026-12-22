@@ -36,6 +36,49 @@ pub struct Settings {
     /// UI language: `"en"` (English) or `"fa"` (Persian / Farsi).
     #[serde(default = "default_language")]
     pub language: String,
+    /// Home IP (residential proxy) egress selected on the main screen.
+    #[serde(default)]
+    pub home_ip_enabled: bool,
+    /// Proxy type of the home IP endpoint: `"socks5"` or `"http"`.
+    #[serde(default = "default_home_kind")]
+    pub home_ip_kind: String,
+    /// `host:port` of the residential proxy.
+    #[serde(default)]
+    pub home_ip_server: String,
+    #[serde(default)]
+    pub home_ip_user: String,
+    #[serde(default)]
+    pub home_ip_pass: String,
+    /// Route the proxy connection itself through Tor (chain Tor → home IP).
+    #[serde(default)]
+    pub home_ip_chain_tor: bool,
+    /// One-time flag: the built-in defaults were already merged into the lists, so a
+    /// user who removes them keeps them removed.
+    #[serde(default)]
+    pub seeded_defaults: bool,
+    /// One-time flag for the default ad/tracker block list.
+    #[serde(default)]
+    pub seeded_ad_defaults: bool,
+    /// One-time flag for the extended domestic direct-domain defaults.
+    #[serde(default)]
+    pub seeded_domestic_defaults_v2: bool,
+    /// One-time flag for the extended ad/tracker block defaults.
+    #[serde(default)]
+    pub seeded_ad_defaults_v2: bool,
+    /// LAN sharing: expose the tunnel as a proxy on the local network.
+    #[serde(default)]
+    pub share_enabled: bool,
+    #[serde(default = "default_share_port")]
+    pub share_port: u16,
+    #[serde(default)]
+    pub share_user: String,
+    #[serde(default)]
+    pub share_pass: String,
+}
+
+fn default_share_port() -> u16 {
+    // Outside the Psiphon port range (19080-19099) so the two never collide.
+    19075
 }
 
 fn default_true() -> bool {
@@ -46,9 +89,13 @@ fn default_language() -> String {
     "en".to_string()
 }
 
+fn default_home_kind() -> String {
+    "socks5".to_string()
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Self {
+        let mut settings = Self {
             psiphon_enabled: true,
             psiphon_region: String::new(),
             known_regions: Vec::new(),
@@ -58,11 +105,80 @@ impl Default for Settings {
             block_domains: Vec::new(),
             default_tunnel: true,
             language: default_language(),
-        }
+            home_ip_enabled: false,
+            home_ip_kind: default_home_kind(),
+            home_ip_server: String::new(),
+            home_ip_user: String::new(),
+            home_ip_pass: String::new(),
+            home_ip_chain_tor: false,
+            seeded_defaults: false,
+            seeded_ad_defaults: false,
+            seeded_domestic_defaults_v2: false,
+            seeded_ad_defaults_v2: false,
+            share_enabled: false,
+            share_port: default_share_port(),
+            share_user: String::new(),
+            share_pass: String::new(),
+        };
+        settings.seed_defaults();
+        settings
     }
 }
 
 impl Settings {
+    /// Merges the built-in defaults into the lists exactly once. Afterwards they are
+    /// ordinary entries: the user can remove them and they stay removed.
+    /// Returns true when something was seeded (the caller should save).
+    pub fn seed_defaults(&mut self) -> bool {
+        let mut changed = false;
+        if !self.seeded_defaults {
+            self.seeded_defaults = true;
+            changed = true;
+            for p in INTERNAL_PROCESSES {
+                if !self.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(p)) {
+                    self.excluded_apps.push(p.to_string());
+                }
+            }
+            for d in BUILTIN_DIRECT_DOMAINS
+                .iter()
+                .chain(DOMESTIC_DIRECT_DEFAULTS_V2.iter())
+            {
+                if !self.direct_domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                    self.direct_domains.push(d.to_string());
+                }
+            }
+        }
+        if !self.seeded_ad_defaults {
+            self.seeded_ad_defaults = true;
+            changed = true;
+            for d in AD_DEFAULT_DOMAINS {
+                if !self.block_domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                    self.block_domains.push(d.to_string());
+                }
+            }
+        }
+        // One-time migrations for settings files created by older builds: only the newly
+        // introduced defaults are merged, so entries the user already removed stay removed.
+        if !self.seeded_domestic_defaults_v2 {
+            self.seeded_domestic_defaults_v2 = true;
+            changed = true;
+            for d in DOMESTIC_DIRECT_DEFAULTS_V2 {
+                if !self.direct_domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                    self.direct_domains.push(d.to_string());
+                }
+            }
+        }
+        if !self.seeded_ad_defaults_v2 {
+            self.seeded_ad_defaults_v2 = true;
+            changed = true;
+            for d in AD_DEFAULT_DOMAINS_V2 {
+                if !self.block_domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                    self.block_domains.push(d.to_string());
+                }
+            }
+        }
+        changed
+    }
     pub fn load(path: &Path) -> Self {
         fs::read(path)
             .ok()
@@ -81,6 +197,86 @@ impl Settings {
         fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
         Ok(())
     }
+}
+
+/// A resolved home-IP (residential) proxy endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeProxy {
+    /// `"socks5"` or `"http"`.
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub chain_tor: bool,
+}
+
+/// Resolves the home-IP proxy from the settings, accepting whatever format the vendor
+/// provided: `host:port`, `host:port:user:pass`, `socks5://host:port`,
+/// `http://user:pass@host:port` and `https://...`. Explicit user/password fields win over
+/// credentials embedded in the address.
+pub fn resolve_home_proxy(s: &Settings) -> Option<HomeProxy> {
+    let raw = s.home_ip_server.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut kind = if s.home_ip_kind.eq_ignore_ascii_case("http") {
+        "http".to_string()
+    } else {
+        "socks5".to_string()
+    };
+    let mut rest = raw.to_string();
+    if let Some((scheme, tail)) = rest.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        kind = if scheme.starts_with("http") {
+            "http".to_string()
+        } else {
+            "socks5".to_string()
+        };
+        rest = tail.to_string();
+    }
+    let mut user = s.home_ip_user.trim().to_string();
+    let mut pass = s.home_ip_pass.trim().to_string();
+    if let Some(pos) = rest.rfind('@') {
+        let creds = rest[..pos].to_string();
+        rest = rest[pos + 1..].to_string();
+        if let Some((u, p)) = creds.split_once(':') {
+            if user.is_empty() {
+                user = u.to_string();
+            }
+            if pass.is_empty() {
+                pass = p.to_string();
+            }
+        }
+    }
+    let rest = rest.trim_end_matches('/');
+    // host:port:user:pass (vendor "proxy list" style)
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (host, port) = match parts.as_slice() {
+        [host, port, u, p, ..] if !host.is_empty() => {
+            if user.is_empty() {
+                user = u.to_string();
+            }
+            if pass.is_empty() {
+                pass = p.to_string();
+            }
+            (host.to_string(), port.parse::<u16>().ok()?)
+        }
+        [host, port] => (host.to_string(), port.parse::<u16>().ok()?),
+        _ => return None,
+    };
+    let host = host.trim_matches(|c| c == '[' || c == ']').to_string();
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some(HomeProxy {
+        kind,
+        host,
+        port,
+        user,
+        pass,
+        chain_tor: s.home_ip_chain_tor,
+    })
 }
 
 /// Normalizes a UI language code to `"fa"` (Persian) or `"en"` (English, fallback).
@@ -281,6 +477,13 @@ pub const INTERNAL_PROCESSES: &[&str] = &[
     "securityhealthsystray.exe",
     "msmpeng.exe",
     "nissrv.exe",
+    "mpdefendercoreservice.exe",
+    "mpcmdrun.exe",
+    "smartscreen.exe",
+    "sgrmbroker.exe",
+    "searchprotocolhost.exe",
+    "searchfilterhost.exe",
+    "usocoreworker.exe",
     "audiodg.exe",
     "msiexec.exe",
     "trustedinstaller.exe",
@@ -296,6 +499,111 @@ pub const INTERNAL_PROCESSES: &[&str] = &[
 pub fn is_internal_process(name_lower: &str) -> bool {
     INTERNAL_PROCESSES.iter().any(|p| *p == name_lower)
 }
+
+/// Domains that always bypass the tunnel, whatever the user settings say: the whole
+/// Iranian TLD plus domestic financial/trading sites (banks, brokers, market data).
+/// Matched as suffixes, so every subdomain is included too.
+pub const BUILTIN_DIRECT_DOMAINS: &[&str] = &[
+    "ir",
+    "tgju.org",
+    "emofid.com",
+    "agah.com",
+    "kian.trade",
+    "irfarabi.com",
+    "parsianbroker.com",
+    "exirbroker.com",
+    "irbroker.com",
+    "irbroker2.com",
+];
+
+/// Popular domestic (Iranian) services outside the `.ir` TLD, added as a one-time migration for
+/// settings files created before this list existed. Ordinary editable entries afterwards.
+pub const DOMESTIC_DIRECT_DEFAULTS_V2: &[&str] = &[
+    "aparat.com",
+    "digikala.com",
+    "filimo.com",
+    "telewebion.com",
+    "varzesh3.com",
+    "torob.com",
+    "sheypoor.com",
+    "digiato.com",
+    "eitaa.com",
+    "bale.ai",
+    "zarinpal.com",
+    "jabama.com",
+    "neshan.org",
+];
+
+/// Common ad/tracker domains seeded into the block list: they are rejected entirely,
+/// so their traffic never consumes bandwidth. Ordinary entries - removable.
+pub const AD_DEFAULT_DOMAINS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "c.pub.network",
+    "adnxs.com",
+    "scorecardresearch.com",
+];
+
+/// Additional mainstream ad, tracking and telemetry domains, merged once for settings files
+/// created before the expanded list existed. Ordinary editable entries afterwards.
+pub const AD_DEFAULT_DOMAINS_V2: &[&str] = &[
+    "2mdn.net",
+    "adform.net",
+    "adroll.com",
+    "ads.tiktok.com",
+    "ads.twitter.com",
+    "adsafeprotected.com",
+    "adsrvr.org",
+    "advertising.com",
+    "amazon-adsystem.com",
+    "analytics.tiktok.com",
+    "app-measurement.com",
+    "appsflyer.com",
+    "bidswitch.net",
+    "casalemedia.com",
+    "clarity.ms",
+    "contextweb.com",
+    "criteo.com",
+    "criteo.net",
+    "demdex.net",
+    "exelator.com",
+    "flashtalking.com",
+    "gumgum.com",
+    "hotjar.com",
+    "indexww.com",
+    "lijit.com",
+    "mathtag.com",
+    "media.net",
+    "mgid.com",
+    "mixpanel.com",
+    "moatads.com",
+    "omtrdc.net",
+    "openx.net",
+    "outbrain.com",
+    "pubmatic.com",
+    "px.ads.linkedin.com",
+    "quantserve.com",
+    "revcontent.com",
+    "rubiconproject.com",
+    "sharethrough.com",
+    "simpli.fi",
+    "snap.licdn.com",
+    "spotxchange.com",
+    "stackadapt.com",
+    "static.ads-twitter.com",
+    "taboola.com",
+    "tapad.com",
+    "teads.tv",
+    "tremorhub.com",
+    "turn.com",
+    "yieldmo.com",
+    "zedo.com",
+];
 
 #[cfg(test)]
 mod tests {
@@ -324,16 +632,90 @@ mod tests {
     }
 
     #[test]
+    fn resolves_home_proxy_in_vendor_formats() {
+        let mut s = Settings::default();
+        assert_eq!(resolve_home_proxy(&s), None);
+        // Plain host:port keeps the selected type.
+        s.home_ip_server = "1.2.3.4:8080".into();
+        let p = resolve_home_proxy(&s).unwrap();
+        assert_eq!((p.kind.as_str(), p.host.as_str(), p.port), ("socks5", "1.2.3.4", 8080));
+        // Full URL: scheme and credentials are taken from the URL.
+        s.home_ip_server = "http://u1:p1@5.6.7.8:3128".into();
+        let p = resolve_home_proxy(&s).unwrap();
+        assert_eq!(
+            (p.kind.as_str(), p.host.as_str(), p.port, p.user.as_str(), p.pass.as_str()),
+            ("http", "5.6.7.8", 3128, "u1", "p1")
+        );
+        // Vendor list style host:port:user:pass.
+        s.home_ip_server = "9.9.9.9:1080:user2:pass2".into();
+        let p = resolve_home_proxy(&s).unwrap();
+        assert_eq!((p.port, p.user.as_str(), p.pass.as_str()), (1080, "user2", "pass2"));
+        // Explicit fields win over URL credentials.
+        s.home_ip_server = "socks5://urluser:urlpass@1.1.1.1:1080".into();
+        s.home_ip_user = "fielduser".into();
+        assert_eq!(resolve_home_proxy(&s).unwrap().user, "fielduser");
+        // Invalid input resolves to nothing.
+        s.home_ip_server = "no-port-here".into();
+        assert_eq!(resolve_home_proxy(&s), None);
+    }
+
+    #[test]
     fn default_settings_are_tunnel_default() {
         let s = Settings::default();
         assert!(s.psiphon_enabled);
         assert!(s.default_tunnel);
-        assert!(s.block_domains.is_empty());
         assert!(s.tor_apps.is_empty());
+        // Ad/tracker domains are seeded into the (editable) block list.
+        assert!(s.block_domains.iter().any(|d| d == "doubleclick.net"));
+        assert!(s.block_domains.iter().any(|d| d == "taboola.com"));
+        // Domestic services outside .ir are seeded as direct.
+        assert!(s.direct_domains.iter().any(|d| d == "aparat.com"));
+        assert!(s.direct_domains.iter().any(|d| d == "digikala.com"));
+        assert!(s.seeded_domestic_defaults_v2);
+        assert!(s.seeded_ad_defaults_v2);
+        // Every default is valid and unique within its list.
+        let mut seen_direct = std::collections::HashSet::new();
+        for d in &s.direct_domains {
+            assert_eq!(normalize_domain(d).as_deref(), Some(d.as_str()));
+            assert!(seen_direct.insert(d.as_str()), "duplicate direct default {d}");
+        }
+        let mut seen_block = std::collections::HashSet::new();
+        for d in &s.block_domains {
+            assert_eq!(normalize_domain(d).as_deref(), Some(d.as_str()));
+            assert!(seen_block.insert(d.as_str()), "duplicate block default {d}");
+        }
         assert_eq!(s.language, "en");
         assert_eq!(normalize_language("fa"), "fa");
         assert_eq!(normalize_language("fa-IR"), "fa");
         assert_eq!(normalize_language("en"), "en");
         assert_eq!(normalize_language("de"), "en");
+    }
+
+    #[test]
+    fn extended_defaults_migrate_once_and_keep_removals() {
+        // Settings written by an older build: old flags set, new flags absent, and the user
+        // had removed an old default from each list.
+        let json = r#"{
+            "seeded_defaults": true,
+            "seeded_ad_defaults": true,
+            "direct_domains": ["ir"],
+            "block_domains": ["doubleclick.net"]
+        }"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        assert!(!s.seeded_domestic_defaults_v2);
+        assert!(!s.seeded_ad_defaults_v2);
+        assert!(s.seed_defaults());
+        assert!(s.direct_domains.iter().any(|d| d == "aparat.com"));
+        assert!(s.block_domains.iter().any(|d| d == "taboola.com"));
+        // Previously removed defaults are not resurrected; only the new lists are merged.
+        assert!(!s.direct_domains.iter().any(|d| d == "tgju.org"));
+        assert!(!s.block_domains.iter().any(|d| d == "googlesyndication.com"));
+        // The migration never runs twice.
+        let before = s.direct_domains.clone();
+        assert!(!s.seed_defaults());
+        assert_eq!(s.direct_domains, before);
+        s.direct_domains.retain(|d| d != "aparat.com");
+        assert!(!s.seed_defaults());
+        assert!(!s.direct_domains.iter().any(|d| d == "aparat.com"));
     }
 }

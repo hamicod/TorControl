@@ -29,6 +29,14 @@ use crate::winproxy;
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// This machine's IPv4 address on the local network. A UDP "connect" sends nothing -
+/// it only asks Windows which interface and address would be used for that route.
+fn local_lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTROL_GRACE: Duration = Duration::from_secs(15);
 const CONTROL_LOSS_GRACE: Duration = Duration::from_secs(12);
@@ -40,6 +48,10 @@ const EXTERNAL_PROBE_RETRY: Duration = Duration::from_secs(6);
 const HANDSHAKE_INTERVAL: Duration = Duration::from_millis(1000);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1200);
 const BOOTSTRAP_QUERY_INTERVAL: Duration = Duration::from_millis(500);
+/// How often the LAN-sharing client count is refreshed (cheap, local TCP table read).
+const SHARE_CLIENT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the public egress IP is re-probed while the tunnel is running.
+const EGRESS_PROBE_INTERVAL: Duration = Duration::from_secs(40);
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(800);
 const EXTERNAL_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const PSIPHON_ENABLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -59,6 +71,29 @@ pub enum Command {
     SetPsiphon(bool),
     SetPsiphonRegion(String),
     ResetTraffic,
+    /// Empties the Usage table and restarts its counter clock.
+    ResetUsage,
+    /// Re-measures ping/jitter through the active egress (click on the numbers).
+    ProbeLatency,
+    /// Terminates a process by image name (Usage tab context menu).
+    CloseApp(String),
+    /// LAN sharing configuration (enabled, port, username, password).
+    SetShareConfig {
+        enabled: bool,
+        port: u16,
+        user: String,
+        pass: String,
+    },
+    /// Home IP egress switch on the main screen.
+    SetHomeIp(bool),
+    /// Home IP proxy configuration from the settings screen.
+    SetHomeIpConfig {
+        kind: String,
+        server: String,
+        user: String,
+        pass: String,
+        chain_tor: bool,
+    },
     AddExcludedApp(String),
     RemoveExcludedApp(String),
     AddTorApp(String),
@@ -83,6 +118,16 @@ fn command_label(cmd: &Command) -> String {
         Command::SetPsiphon(on) => format!("set psiphon {on}"),
         Command::SetPsiphonRegion(code) => format!("set psiphon region {code}"),
         Command::ResetTraffic => "reset traffic".to_string(),
+        Command::ResetUsage => "reset usage".to_string(),
+        Command::ProbeLatency => "probe latency".to_string(),
+        Command::CloseApp(name) => format!("close app {name}"),
+        Command::SetShareConfig { enabled, port, .. } => {
+            format!("set share {enabled} port {port}")
+        }
+        Command::SetHomeIp(on) => format!("set home ip {on}"),
+        Command::SetHomeIpConfig { kind, server, .. } => {
+            format!("set home ip config {kind} {server}")
+        }
         Command::AddExcludedApp(name) => format!("add excluded app {name}"),
         Command::RemoveExcludedApp(name) => format!("remove excluded app {name}"),
         Command::AddTorApp(name) => format!("add tor app {name}"),
@@ -147,6 +192,31 @@ pub struct ViewState {
     pub egress_ip: Option<String>,
     /// Two-letter country code for `egress_ip` (Tor GeoIP, or the Psiphon region).
     pub egress_cc: Option<String>,
+    /// Home IP (residential proxy) configuration and switch state.
+    pub home_ip_enabled: bool,
+    pub home_ip_configured: bool,
+    pub home_ip_kind: String,
+    pub home_ip_server: String,
+    pub home_ip_user: String,
+    pub home_ip_pass: String,
+    pub home_ip_chain_tor: bool,
+    /// LAN sharing (proxy for other devices on the network).
+    pub share_enabled: bool,
+    pub share_port: u16,
+    pub share_user: String,
+    pub share_pass: String,
+    /// This machine's address on the local network (shown to configure the clients).
+    pub share_lan_ip: Option<String>,
+    /// Distinct remote devices currently connected to the LAN sharing proxy.
+    pub share_clients: usize,
+    /// Round-trip latency through the active egress, in milliseconds.
+    pub ping_ms: Option<u16>,
+    /// Mean absolute difference between consecutive latency samples.
+    pub jitter_ms: Option<u16>,
+    /// Local timestamp when the Usage counter started (first run or last clear).
+    pub usage_started: String,
+    /// Per-process usage rows `(name, download, upload)`, biggest total first.
+    pub usage_apps: Vec<(String, u64, u64)>,
     pub busy: bool,
     pub notice: Option<Notice>,
     pub socks_port: u16,
@@ -178,6 +248,23 @@ impl ViewState {
             language: "en".to_string(),
             egress_ip: None,
             egress_cc: None,
+            home_ip_enabled: false,
+            home_ip_configured: false,
+            home_ip_kind: "socks5".to_string(),
+            home_ip_server: String::new(),
+            home_ip_user: String::new(),
+            home_ip_pass: String::new(),
+            home_ip_chain_tor: false,
+            share_enabled: false,
+            share_port: 19075,
+            share_user: String::new(),
+            share_pass: String::new(),
+            share_lan_ip: None,
+            share_clients: 0,
+            ping_ms: None,
+            jitter_ms: None,
+            usage_started: String::new(),
+            usage_apps: Vec::new(),
             busy: false,
             notice: None,
             socks_port,
@@ -282,6 +369,21 @@ struct Controller {
     egress_cc: Option<String>,
     last_egress_probe: Option<Instant>,
     egress_probe_rx: Option<Receiver<(Option<String>, Option<String>)>>,
+    /// Latency samples through the egress (ping/jitter).
+    ping_ms: Option<u16>,
+    jitter_ms: Option<u16>,
+    latency_samples: std::collections::VecDeque<f64>,
+    /// Egress the current samples belong to; a change clears them and measures once.
+    latency_egress: Option<Egress>,
+    latency_wanted: bool,
+    latency_probe_rx: Option<Receiver<Option<f64>>>,
+    /// Cumulative per-process usage table (Usage tab), persisted in `usage.json`.
+    usage: crate::usage::UsageTotals,
+    usage_dirty: bool,
+    last_usage_save: Instant,
+    last_usage_poll: Instant,
+    /// Last seen byte counters per open mihomo connection id.
+    usage_conn_last: std::collections::HashMap<String, (u64, u64)>,
 
     settings: Settings,
     counters: Arc<TrafficCounters>,
@@ -318,7 +420,11 @@ struct Controller {
     last_saved_traffic: (u64, u64),
     last_traffic_save: Instant,
     last_region_scan: Instant,
-    last_consumer_report: Instant,
+    /// This machine's address on the local network (for LAN sharing instructions).
+    lan_ip: Option<String>,
+    /// Distinct LAN devices currently connected to the sharing proxy, and when it was checked.
+    share_clients: usize,
+    last_share_clients_poll: Option<Instant>,
 }
 
 impl Controller {
@@ -332,7 +438,13 @@ impl Controller {
     ) -> Self {
         let mut settings = Settings::load(&cfg.settings_file());
         settings.language = settings::normalize_language(&settings.language);
+        // One-time migration: merge the built-in defaults into an existing settings file.
+        // They are ordinary entries afterwards and the user can remove them.
+        if settings.seed_defaults() {
+            let _ = settings.save(&cfg.settings_file());
+        }
         let initial_traffic = counters.snapshot();
+        let usage = crate::usage::UsageTotals::load(&cfg.usage_file());
         Self {
             cfg,
             ctx,
@@ -362,6 +474,17 @@ impl Controller {
             egress_cc: None,
             last_egress_probe: None,
             egress_probe_rx: None,
+            ping_ms: None,
+            jitter_ms: None,
+            latency_samples: std::collections::VecDeque::new(),
+            latency_egress: None,
+            latency_wanted: false,
+            latency_probe_rx: None,
+            usage,
+            usage_dirty: false,
+            last_usage_save: Instant::now(),
+            last_usage_poll: Instant::now(),
+            usage_conn_last: std::collections::HashMap::new(),
             settings,
             counters,
             tray,
@@ -391,7 +514,9 @@ impl Controller {
             last_saved_traffic: initial_traffic,
             last_traffic_save: Instant::now(),
             last_region_scan: Instant::now() - Duration::from_secs(10),
-            last_consumer_report: Instant::now(),
+            lan_ip: local_lan_ip(),
+            share_clients: 0,
+            last_share_clients_poll: None,
         }
     }
 
@@ -653,10 +778,29 @@ impl Controller {
             Command::SetPsiphonRegion(code) => self.set_psiphon_region(code),
             Command::ResetTraffic => {
                 self.counters.reset();
-                let _ = stats::save_traffic(&self.cfg.traffic_file(), 0, 0);
+                let _ = stats::save_traffic(&self.cfg.traffic_file(), 0, 0, 0, 0);
                 self.last_saved_traffic = (0, 0);
                 self.last_traffic_save = Instant::now();
             }
+            Command::ResetUsage => self.reset_usage(),
+            Command::ProbeLatency => {
+                self.latency_wanted = true;
+            }
+            Command::CloseApp(name) => self.close_app(&name),
+            Command::SetShareConfig {
+                enabled,
+                port,
+                user,
+                pass,
+            } => self.set_share_config(enabled, port, user, pass),
+            Command::SetHomeIp(on) => self.set_home_ip(on),
+            Command::SetHomeIpConfig {
+                kind,
+                server,
+                user,
+                pass,
+                chain_tor,
+            } => self.set_home_ip_config(kind, server, user, pass, chain_tor),
             Command::AddExcludedApp(name) => self.add_excluded_app(name),
             Command::RemoveExcludedApp(name) => self.remove_excluded_app(&name),
             Command::AddTorApp(name) => self.add_tor_app(name),
@@ -1333,11 +1477,7 @@ impl Controller {
                     }
                 }
                 let warning = eng.take_warning();
-                let desired = if self.settings.psiphon_enabled && self.psiphon_ready() {
-                    Egress::Psiphon
-                } else {
-                    Egress::Tor
-                };
+                let desired = self.desired_egress();
                 if let Err(e) = eng.set_egress(desired) {
                     eng.stop();
                     self.cleanup_after_failed_enable();
@@ -1367,6 +1507,7 @@ impl Controller {
                         self.region_label()
                     ),
                     Egress::Tor => "Tunnel is ON: Mihomo TUN active, egress Tor; fail-closed kill switch armed.".to_string(),
+                    Egress::HomeIp => "Tunnel is ON: Mihomo TUN active, egress Home IP; fail-closed kill switch armed.".to_string(),
                 };
                 match &warning {
                     Some(w) => self.set_notice(format!("{msg} {w}"), true),
@@ -1375,7 +1516,8 @@ impl Controller {
                 // Psiphon (if enabled in settings) starts AFTER the TUN adapter is up on the Tor
                 // egress. Traffic keeps using Tor until the Psiphon tunnel proves ready, then the
                 // existing readiness-gated switch (progress_psiphon_switch) reloads and selects it.
-                if self.settings.psiphon_enabled {
+                // With the home IP selected as egress, Psiphon is not needed and stays off.
+                if self.settings.psiphon_enabled && desired != Egress::HomeIp {
                     if !self.cfg.psiphon_exe.is_file() {
                         self.settings.psiphon_enabled = false;
                         self.save_settings();
@@ -1444,7 +1586,7 @@ impl Controller {
         self.last_egress_probe = None;
     }
 
-    /// Probes the public egress IP (through the active SOCKS egress) every ~20 s and asks
+    /// Probes the public egress IP (through the active SOCKS egress) every ~40 s and asks
     /// Tor's GeoIP database for its country. Runs in a helper thread so the 250 ms control
     /// loop never blocks on network timeouts.
     fn poll_egress_probe(&mut self) {
@@ -1462,6 +1604,8 @@ impl Controller {
                     self.egress_ip = ip;
                     self.egress_cc = cc;
                     self.egress_probe_rx = None;
+                    // A changed exit IP makes the old latency numbers stale.
+                    self.latency_wanted = true;
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => self.egress_probe_rx = None,
@@ -1472,13 +1616,22 @@ impl Controller {
         }
         if self
             .last_egress_probe
-            .map_or(false, |t| t.elapsed() < Duration::from_secs(20))
+            .map_or(false, |t| t.elapsed() < EGRESS_PROBE_INTERVAL)
         {
             return;
         }
+        let home = if self.active_egress == Some(Egress::HomeIp) {
+            match egress::ProxySpec::from_settings(&self.settings) {
+                Some(spec) => Some(spec),
+                None => return,
+            }
+        } else {
+            None
+        };
         let socks = match self.active_egress {
             Some(Egress::Psiphon) => self.current_psiphon_port(),
             Some(Egress::Tor) => self.cfg.socks_port,
+            Some(Egress::HomeIp) => 0,
             None => return,
         };
         let control = self
@@ -1490,7 +1643,10 @@ impl Controller {
         let (tx, rx) = mpsc::channel();
         self.egress_probe_rx = Some(rx);
         thread::spawn(move || {
-            let ip = egress::probe_ip(socks, Duration::from_secs(8));
+            let ip = match &home {
+                Some(spec) => egress::probe_ip_via_proxy(spec, Duration::from_secs(8)),
+                None => egress::probe_ip(socks, Duration::from_secs(8)),
+            };
             let cc = match (&ip, control) {
                 (Some(ip), Some((port, cookie))) => {
                     tor::query_country(port, &cookie, ip, Duration::from_secs(2))
@@ -1499,6 +1655,166 @@ impl Controller {
             };
             let _ = tx.send((ip, cc));
         });
+    }
+
+    /// Measures round-trip latency through the active egress. Not periodic: it runs once when
+    /// an egress first becomes active (or changes) and whenever the user clicks the numbers.
+    fn poll_latency(&mut self) {
+        if let Some(rx) = self.latency_probe_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.latency_probe_rx = None;
+                    if let Some(ms) = result {
+                        if self.latency_samples.len() >= 5 {
+                            self.latency_samples.pop_front();
+                        }
+                        self.latency_samples.push_back(ms);
+                        self.ping_ms = Some(ms.round().clamp(0.0, u16::MAX as f64) as u16);
+                        if self.latency_samples.len() >= 2 {
+                            let samples: Vec<f64> =
+                                self.latency_samples.iter().copied().collect();
+                            let diffs: Vec<f64> = samples
+                                .windows(2)
+                                .map(|w| (w[1] - w[0]).abs())
+                                .collect();
+                            let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+                            self.jitter_ms =
+                                Some(mean.round().clamp(0.0, u16::MAX as f64) as u16);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.latency_probe_rx = None,
+            }
+        }
+        // A new (or no) egress: old numbers are meaningless - clear them and measure once.
+        if self.latency_egress != self.active_egress {
+            self.latency_egress = self.active_egress;
+            self.ping_ms = None;
+            self.jitter_ms = None;
+            self.latency_samples.clear();
+            self.latency_wanted = self.active_egress.is_some();
+        }
+        if !self.latency_wanted || !self.tunnel_on || !self.engine_running {
+            return;
+        }
+        let home = if self.active_egress == Some(Egress::HomeIp) {
+            egress::ProxySpec::from_settings(&self.settings)
+        } else {
+            None
+        };
+        let socks = match self.active_egress {
+            Some(Egress::Psiphon) => self.current_psiphon_port(),
+            Some(Egress::Tor) => self.cfg.socks_port,
+            Some(Egress::HomeIp) => {
+                if home.is_none() {
+                    return;
+                }
+                0
+            }
+            None => return,
+        };
+        self.latency_wanted = false;
+        let (tx, rx) = mpsc::channel();
+        self.latency_probe_rx = Some(rx);
+        thread::spawn(move || {
+            let result = match &home {
+                Some(spec) => egress::latency_via_proxy(spec, Duration::from_secs(4)),
+                None => {
+                    let addr =
+                        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks));
+                    let started = Instant::now();
+                    tor::socks_connect(addr, "1.1.1.1", 80, Duration::from_secs(4))
+                        .map(|stream| {
+                            drop(stream);
+                            started.elapsed().as_secs_f64() * 1000.0
+                        })
+                        .ok()
+                }
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Refreshes the number of distinct LAN devices currently connected to the sharing proxy.
+    /// Only polls while sharing is on and the tunnel engine exists; otherwise reports zero.
+    fn poll_share_clients(&mut self) {
+        let active = self.settings.share_enabled
+            && self.settings.share_port > 0
+            && self.tunnel_on
+            && self.engine.is_some();
+        if !active {
+            self.share_clients = 0;
+            self.last_share_clients_poll = None;
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_share_clients_poll
+            .map_or(false, |t| now.duration_since(t) < SHARE_CLIENT_POLL_INTERVAL)
+        {
+            return;
+        }
+        self.last_share_clients_poll = Some(now);
+        self.share_clients = tor::count_share_clients(self.settings.share_port, self.lan_ip.as_deref());
+    }
+
+    /// Sums the growth of every open mihomo connection into the per-process usage table.
+    fn poll_usage(&mut self) {
+        if !self.tunnel_on || self.engine.is_none() {
+            self.usage_conn_last.clear();
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_usage_poll) < Duration::from_secs(1) {
+            return;
+        }
+        self.last_usage_poll = now;
+        let Some(conns) = self.engine.as_mut().and_then(|e| e.connection_snapshot()) else {
+            return;
+        };
+        let mut changed = false;
+        let mut live = std::collections::HashSet::new();
+        for (id, name, down, up, via_egress) in &conns {
+            live.insert(id.clone());
+            let (last_down, last_up) = self.usage_conn_last.get(id).copied().unwrap_or((0, 0));
+            self.usage_conn_last.insert(id.clone(), (*down, *up));
+            let down_delta = down.saturating_sub(last_down);
+            let up_delta = up.saturating_sub(last_up);
+            if down_delta > 0 || up_delta > 0 {
+                self.usage.add(name, down_delta, up_delta);
+                changed = true;
+                // The bytes that actually leave the machine once (ISP-billed traffic).
+                if *via_egress {
+                    self.counters
+                        .tunnel_down
+                        .fetch_add(down_delta, AtomicOrdering::Relaxed);
+                    self.counters
+                        .tunnel_up
+                        .fetch_add(up_delta, AtomicOrdering::Relaxed);
+                }
+            }
+        }
+        self.usage_conn_last.retain(|id, _| live.contains(id));
+        if changed {
+            self.usage_dirty = true;
+        }
+        if self.usage_dirty && now.duration_since(self.last_usage_save) >= Duration::from_secs(10) {
+            self.last_usage_save = now;
+            if self.usage.save(&self.cfg.usage_file()).is_ok() {
+                self.usage_dirty = false;
+            }
+        }
+    }
+
+    /// Clears the Usage table and restarts its counter clock (existing connections keep
+    /// counting only from their current byte values).
+    fn reset_usage(&mut self) {
+        self.usage.clear();
+        let _ = self.usage.save(&self.cfg.usage_file());
+        self.usage_dirty = false;
+        self.last_usage_save = Instant::now();
+        self.publish(true);
     }
 
     /// Stops the engine gracefully and drops the kill switch, restoring direct networking. Called
@@ -1734,11 +2050,7 @@ impl Controller {
             return;
         }
         let ps_port = self.current_psiphon_port();
-        let desired = if self.settings.psiphon_enabled {
-            Egress::Psiphon
-        } else {
-            Egress::Tor
-        };
+        let desired = self.desired_egress();
         if self.engine_psiphon_port != ps_port {
             if let Err(e) = self.reload_engine(desired) {
                 self.set_notice(
@@ -1759,6 +2071,132 @@ impl Controller {
     // -----------------------------------------------------------------------------------------
     // Psiphon switch / region / supervision
     // -----------------------------------------------------------------------------------------
+
+    fn desired_egress(&self) -> Egress {
+        if self.settings.home_ip_enabled && settings::resolve_home_proxy(&self.settings).is_some() {
+            Egress::HomeIp
+        } else if self.settings.psiphon_enabled && self.psiphon_ready() {
+            Egress::Psiphon
+        } else {
+            Egress::Tor
+        }
+    }
+
+    /// Main-screen Home IP switch: selects (or leaves) the residential egress. The kill
+    /// switch stays armed the whole time, so apps can never fall back to a direct path.
+    fn set_home_ip(&mut self, enabled: bool) {
+        if self.busy || self.pending_enable.is_some() {
+            return;
+        }
+        if enabled && settings::resolve_home_proxy(&self.settings).is_none() {
+            self.set_notice(
+                "Home IP is not configured yet: open Settings → General and enter the proxy address."
+                    .to_string(),
+                true,
+            );
+            self.publish(true);
+            return;
+        }
+        if self.settings.home_ip_enabled == enabled {
+            return;
+        }
+        self.settings.home_ip_enabled = enabled;
+        self.save_settings();
+        if self.tunnel_on && self.engine.is_some() {
+            let desired = self.desired_egress();
+            match self.reload_engine(desired) {
+                Ok(()) => {
+                    let msg = if enabled {
+                        format!(
+                            "Home IP is ON: traffic now exits through the home IP proxy ({}).",
+                            self.settings.home_ip_server.trim()
+                        )
+                    } else {
+                        format!(
+                            "Home IP is OFF: egress back to {}.",
+                            desired.proxy_name()
+                        )
+                    };
+                    self.set_notice(msg, false);
+                }
+                Err(e) => self.set_notice(
+                    format!("Could not switch the egress to the home IP: {e}"),
+                    true,
+                ),
+            }
+        }
+        self.publish(true);
+    }
+
+    /// Saves the home IP proxy configuration from the settings screen and applies it.
+    fn set_home_ip_config(
+        &mut self,
+        kind: String,
+        server: String,
+        user: String,
+        pass: String,
+        chain_tor: bool,
+    ) {
+        self.settings.home_ip_kind = if kind.eq_ignore_ascii_case("http") {
+            "http".to_string()
+        } else {
+            "socks5".to_string()
+        };
+        self.settings.home_ip_server = server.trim().to_string();
+        self.settings.home_ip_user = user.trim().to_string();
+        self.settings.home_ip_pass = pass.trim().to_string();
+        self.settings.home_ip_chain_tor = chain_tor;
+        if settings::resolve_home_proxy(&self.settings).is_none() {
+            self.settings.home_ip_enabled = false;
+        }
+        self.save_settings();
+        if self.tunnel_on && self.engine.is_some() {
+            let desired = self.desired_egress();
+            if let Err(e) = self.reload_engine(desired) {
+                self.set_notice(format!("Home IP saved, but the engine reload failed: {e}"), true);
+            }
+        }
+        self.publish(true);
+    }
+
+    /// Terminates a user process by image name. The app's own stack (Tor, Mihomo, Psiphon,
+    /// TorControl itself) is never touched - that would break the tunnel or the app.
+    fn close_app(&mut self, name: &str) {
+        let Some(name) = settings::normalize_app(name) else {
+            return;
+        };
+        if settings::is_internal_process(&name) {
+            self.set_notice(
+                format!("{name} belongs to TorControl's own tunnel stack and is not closed here."),
+                true,
+            );
+            self.publish(true);
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let result = std::process::Command::new("taskkill")
+                .args(["/IM", &name, "/F", "/T"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            match result {
+                Ok(out) if out.status.success() => {
+                    self.set_notice(format!("Closed {name}."), false);
+                }
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    self.set_notice(
+                        format!("Could not close {name}: {}", if text.is_empty() { "not running" } else { &text }),
+                        true,
+                    );
+                }
+                Err(e) => self.set_notice(format!("Could not run taskkill: {e}"), true),
+            }
+        }
+        self.publish(true);
+    }
 
     fn set_psiphon_enabled(&mut self, enabled: bool) {
         if self.settings.psiphon_enabled == enabled
@@ -1813,10 +2251,19 @@ impl Controller {
             self.save_settings();
             self.psiphon_switch_deadline = None;
             self.psiphon_restart_failures = 0;
-            match self.reload_engine(Egress::Tor) {
+            let desired = if self.settings.home_ip_enabled {
+                Egress::HomeIp
+            } else {
+                Egress::Tor
+            };
+            match self.reload_engine(desired) {
                 Ok(()) => self.set_notice(
-                    "Psiphon turned off: egress switched to Tor; UDP is rejected in Tor-only mode."
-                        .to_string(),
+                    if desired == Egress::HomeIp {
+                        "Psiphon turned off: egress stays on the home IP."
+                    } else {
+                        "Psiphon turned off: egress switched to Tor; UDP is rejected in Tor-only mode."
+                    }
+                    .to_string(),
                     false,
                 ),
                 Err(e) => self.set_notice(
@@ -1890,7 +2337,11 @@ impl Controller {
             );
             return;
         }
-        match self.reload_engine(Egress::Psiphon) {
+        match self.reload_engine(if self.settings.home_ip_enabled {
+            Egress::HomeIp
+        } else {
+            Egress::Psiphon
+        }) {
             Ok(()) => self.set_notice(
                 format!(
                     "Psiphon is on: traffic now exits through Psiphon ({}) over Tor; egress switched after readiness confirmation.",
@@ -1914,7 +2365,11 @@ impl Controller {
         self.save_settings();
         self.psiphon_restart_failures = 0;
         if self.tunnel_on && self.engine.is_some() {
-            let _ = self.reload_engine(Egress::Tor);
+            let _ = self.reload_engine(if self.settings.home_ip_enabled {
+                Egress::HomeIp
+            } else {
+                Egress::Tor
+            });
             self.set_notice(
                 "Psiphon did not connect through Tor; staying on the Tor egress (Psiphon off, UDP rejected)."
                     .to_string(),
@@ -1962,10 +2417,15 @@ impl Controller {
         }
         self.settings.psiphon_region = code;
         self.save_settings();
-        // Deliberate fail-closed restart of the stack: the engine and Psiphon are
-        // stopped once, then the tunnel comes back on the untouched Tor egress and
-        // Psiphon starts under it; egress switches only after readiness. The kill
-        // switch is never disarmed, so apps can never fall back to direct.
+        self.restart_tunnel_stack(&format!("Country changed to {}", self.region_label()));
+    }
+
+    /// Deliberate fail-closed restart of the tunnel stack (engine + Psiphon) after a
+    /// settings change that cannot be applied in place. The engine and Psiphon are stopped
+    /// once, the tunnel comes back on the untouched Tor egress, Psiphon starts under it and
+    /// the egress switches only after readiness. The kill switch is never disarmed, so apps
+    /// can never fall back to direct.
+    fn restart_tunnel_stack(&mut self, reason: &str) {
         if let Some(mut eng) = self.engine.take() {
             if let Some((down, up)) = eng.poll_traffic_delta() {
                 if down > 0 {
@@ -1987,39 +2447,135 @@ impl Controller {
         // exists collapses when the TUN routes appear (see enable_tunnel).
         match self.respawn_engine(Egress::Tor) {
             Ok(warning) => {
-                let deadline = Instant::now() + PSIPHON_ENABLE_TIMEOUT;
-                match self.spawn_psiphon(deadline) {
-                    Ok(_) => {
-                        self.psiphon_switch_deadline = Some(deadline);
-                        let mut msg = format!(
-                            "Country changed to {}: tunnel restarted on Tor and Psiphon is starting… egress switches when it is ready. The kill switch stayed armed, so apps cannot connect directly.",
-                            self.region_label()
-                        );
-                        if let Some(w) = warning {
-                            msg.push(' ');
-                            msg.push_str(&w);
+                let mut msg = format!(
+                    "{reason}: tunnel restarted on Tor. The kill switch stayed armed, so apps cannot connect directly."
+                );
+                if let Some(w) = warning {
+                    msg.push(' ');
+                    msg.push_str(&w);
+                }
+                if self.settings.psiphon_enabled && self.cfg.psiphon_exe.is_file() {
+                    let deadline = Instant::now() + PSIPHON_ENABLE_TIMEOUT;
+                    match self.spawn_psiphon(deadline) {
+                        Ok(_) => {
+                            self.psiphon_switch_deadline = Some(deadline);
+                            msg.push_str(" Psiphon is starting… egress switches when it is ready.");
                         }
-                        self.set_notice(msg, false);
-                    }
-                    Err(e) => {
-                        self.settings.psiphon_enabled = false;
-                        self.save_settings();
-                        self.set_notice(
-                            format!(
-                                "Country changed, but Psiphon could not start: {e}. The tunnel is back on the Tor egress."
-                            ),
-                            true,
-                        );
+                        Err(e) => {
+                            msg.push_str(&format!(" Psiphon could not start: {e}."));
+                        }
                     }
                 }
+                self.set_notice(msg, false);
             }
-            Err(e) => {
-                self.settings.psiphon_enabled = false;
-                self.save_settings();
-                self.schedule_engine_retry(e);
-            }
+            Err(e) => self.schedule_engine_retry(e),
         }
         self.publish(true);
+    }
+
+    /// LAN sharing: exposes the mixed proxy on the local network with credentials so
+    /// phones or other machines can use the tunnel. The firewall gets exactly one
+    /// inbound rule for the sharing port (Private profile).
+    fn set_share_config(&mut self, enabled: bool, port: u16, user: String, pass: String) {
+        let user = user.trim().to_string();
+        let pass = pass.trim().to_string();
+        if enabled && port == 0 {
+            self.set_notice(
+                "Enter a valid port (1-65535) before turning sharing on.".to_string(),
+                true,
+            );
+            self.publish(true);
+            return;
+        }
+        // Credentials are optional, but all-or-nothing: a lone username (or password) must
+        // not silently turn into an open proxy.
+        if enabled && (user.is_empty() != pass.is_empty()) {
+            self.set_notice(
+                "Enter both username and password, or leave both empty for no authentication."
+                    .to_string(),
+                true,
+            );
+            self.publish(true);
+            return;
+        }
+        if self.settings.share_enabled == enabled
+            && self.settings.share_port == port
+            && self.settings.share_user == user
+            && self.settings.share_pass == pass
+        {
+            return;
+        }
+        self.settings.share_enabled = enabled;
+        self.settings.share_port = port;
+        self.settings.share_user = user;
+        self.settings.share_pass = pass;
+        self.save_settings();
+        // Keep a firewall failure visible: it must not be replaced by the success text.
+        let firewall_error = engine::set_share_firewall_rule(port, enabled).err();
+        if self.tunnel_on && self.engine.is_some() {
+            // The listening socket changes with the config, so the stack is restarted
+            // once (fail-closed: the kill switch stays armed throughout).
+            self.restart_tunnel_stack("Sharing settings changed");
+            if let Some(e) = firewall_error {
+                let mut text = self
+                    .notice
+                    .as_ref()
+                    .map(|n| n.text.clone())
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&format!(
+                    "The sharing firewall rule could not be updated ({e})."
+                ));
+                self.set_notice(text, true);
+                self.publish(true);
+            }
+        } else {
+            let (msg, error) = if enabled {
+                match firewall_error {
+                    Some(e) => (
+                        format!(
+                            "Sharing is ON, but the firewall rule for port {port} could not be created ({e}). Run as administrator so other devices can connect."
+                        ),
+                        true,
+                    ),
+                    None => {
+                        let auth = if self.settings.share_user.is_empty()
+                            || self.settings.share_pass.is_empty()
+                        {
+                            " (no credentials)"
+                        } else {
+                            " with username/password"
+                        };
+                        (
+                            format!(
+                                "Sharing is ON: devices on the network can use {}{} as an HTTP proxy{}.",
+                                self.lan_ip
+                                    .as_deref()
+                                    .map(|ip| format!("{ip}:"))
+                                    .unwrap_or_default(),
+                                port,
+                                auth
+                            ),
+                            false,
+                        )
+                    }
+                }
+            } else {
+                match firewall_error {
+                    Some(e) => (
+                        format!(
+                            "Sharing is OFF, but the Windows Firewall rule could not be removed ({e})."
+                        ),
+                        true,
+                    ),
+                    None => ("Sharing is OFF.".to_string(), false),
+                }
+            };
+            self.set_notice(msg, error);
+            self.publish(true);
+        }
     }
 
     fn supervise_psiphon(&mut self, raw_phase: &TorPhase) {
@@ -2157,8 +2713,9 @@ impl Controller {
         if now.duration_since(self.last_traffic_save) >= Duration::from_secs(5) {
             self.last_traffic_save = now;
             let (down, up) = self.counters.snapshot();
+            let (tdown, tup) = self.counters.tunnel_snapshot();
             if (down, up) != self.last_saved_traffic
-                && stats::save_traffic(&self.cfg.traffic_file(), down, up).is_ok()
+                && stats::save_traffic(&self.cfg.traffic_file(), down, up, tdown, tup).is_ok()
             {
                 self.last_saved_traffic = (down, up);
             }
@@ -2275,32 +2832,13 @@ impl Controller {
                 self.last_traffic_poll = Instant::now();
                 self.poll_engine_traffic();
             }
-            // Periodic per-process traffic report (helps spot what eats bandwidth).
-            if self.engine.is_some()
-                && Instant::now().duration_since(self.last_consumer_report)
-                    >= Duration::from_secs(60)
-            {
-                self.last_consumer_report = Instant::now();
-                if let Some(list) = self.engine.as_mut().and_then(|e| e.top_consumers(6)) {
-                    if !list.is_empty() {
-                        let text = list
-                            .iter()
-                            .map(|(name, down, up)| {
-                                format!(
-                                    "{name} ↓{} ↑{}",
-                                    stats::format_bytes(*down),
-                                    stats::format_bytes(*up)
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        alog!("traffic top (open connections): {text}");
-                    }
-                }
-            }
+            // Per-process usage table (Usage tab) - replaces the old log spam.
+            self.poll_usage();
         } else {
             self.engine_running = false;
         }
+        // 6b. Connected devices on the LAN sharing proxy (shown under the Tor status).
+        self.poll_share_clients();
 
         // 7. Derive the displayed phase.
         let previous_phase = self.phase.clone();
@@ -2328,6 +2866,8 @@ impl Controller {
 
         // 8. Refresh the egress IP label shown inside the status circle.
         self.poll_egress_probe();
+        // 9. Latency samples for the ping/jitter readout.
+        self.poll_latency();
     }
 
     fn probe_owned(&mut self, owned: &OwnedTor) -> TorPhase {
@@ -2629,7 +3169,12 @@ impl Controller {
             let _ = self.graceful_stop_owned(Duration::from_secs(4), Duration::from_secs(10));
         }
         let (down, up) = self.counters.snapshot();
-        let _ = stats::save_traffic(&self.cfg.traffic_file(), down, up);
+        let (tdown, tup) = self.counters.tunnel_snapshot();
+        let _ = stats::save_traffic(&self.cfg.traffic_file(), down, up, tdown, tup);
+        if self.usage_dirty {
+            let _ = self.usage.save(&self.cfg.usage_file());
+            self.usage_dirty = false;
+        }
         let _ = self.persisted.save(&self.cfg.state_file());
     }
 
@@ -2700,6 +3245,23 @@ impl Controller {
             language: self.settings.language.clone(),
             egress_ip: self.egress_ip.clone(),
             egress_cc: self.egress_cc.clone(),
+            home_ip_enabled: self.settings.home_ip_enabled,
+            home_ip_configured: settings::resolve_home_proxy(&self.settings).is_some(),
+            home_ip_kind: self.settings.home_ip_kind.clone(),
+            home_ip_server: self.settings.home_ip_server.clone(),
+            home_ip_user: self.settings.home_ip_user.clone(),
+            home_ip_pass: self.settings.home_ip_pass.clone(),
+            home_ip_chain_tor: self.settings.home_ip_chain_tor,
+            share_enabled: self.settings.share_enabled,
+            share_port: self.settings.share_port,
+            share_user: self.settings.share_user.clone(),
+            share_pass: self.settings.share_pass.clone(),
+            share_lan_ip: self.lan_ip.clone(),
+            share_clients: self.share_clients,
+            ping_ms: self.ping_ms,
+            jitter_ms: self.jitter_ms,
+            usage_started: self.usage.started.clone(),
+            usage_apps: self.usage.sorted(),
             busy: self.busy,
             notice: self.notice.clone(),
             socks_port: self.cfg.socks_port,

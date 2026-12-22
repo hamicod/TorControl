@@ -271,8 +271,6 @@ def main() -> None:
     red = make_tray_icon(master, (255, 92, 122, 255))
     write_single_ico_bmp(HERE / "tray_green.ico", green)
     write_single_ico_bmp(HERE / "tray_red.ico", red)
-    green.resize((128, 128), Image.NEAREST).save(HERE / "tray_green_preview.png")
-    red.resize((128, 128), Image.NEAREST).save(HERE / "tray_red_preview.png")
     print("icons written to", HERE)
 
 

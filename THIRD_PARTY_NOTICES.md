@@ -2,7 +2,8 @@
 
 TorControl bundles and runs the following third-party components. Their license texts are stored in
 `vendor/` and copied next to the built executable (`licenses/` for Mihomo, `licenses/tor/` for Tor
-and `licenses/psiphon/` for Psiphon).
+and `licenses/psiphon/` for Psiphon). Both the Setup installer (`C:\Program Files\TorControl`) and
+the portable zip ship the same `licenses/` folder and this notice.
 
 ## Mihomo (MetaCubeX/mihomo) v1.19.35
 
